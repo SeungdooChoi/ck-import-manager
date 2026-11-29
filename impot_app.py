@@ -553,6 +553,9 @@ def get_schedule_data(table_name='import_schedules', status_filter='ALL'):
         df = pd.DataFrame(s.execute(text(base_sql), params).fetchall())
         return df
 
+# 재고장(stock_by_lot) 연동은 잠시 중단. 다시 켤 때 True로 바꾸면 ARRIVED 저장 시 재고 동기화가 실행된다.
+INVENTORY_SYNC_ENABLED = False
+
 def sync_import_to_inventory(sid):
     """수입 일정 -> 재고 동기화 (수입 전용)"""
     try:
@@ -695,11 +698,11 @@ def save_schedule(data, sid=None, table_name='import_schedules'):
         get_schedule_data.clear()
 
         skip_sync = False
-        if table_name == 'import_schedules' and params.get('status') == 'ARRIVED' and target_id:
+        if INVENTORY_SYNC_ENABLED and table_name == 'import_schedules' and params.get('status') == 'ARRIVED' and target_id:
             with conn.session as s:
                 skip_sync = bool(s.execute(text("SELECT COALESCE(no_stock_sync, FALSE) FROM import_schedules WHERE id = :id"), {"id": target_id}).scalar())
 
-        if table_name == 'import_schedules' and params.get('status') == 'ARRIVED' and target_id and not skip_sync:
+        if INVENTORY_SYNC_ENABLED and table_name == 'import_schedules' and params.get('status') == 'ARRIVED' and target_id and not skip_sync:
             ok, msg = sync_import_to_inventory(target_id)
             if not ok:
                 with conn.session as s:
@@ -927,7 +930,7 @@ def keyword_mask(df, kw, skip_cols=('clearance_info', 'declaration_info')):
 CURRENCY_OPTS = ['USD', 'EUR', 'JPY', 'CNY', 'KRW', 'GBP', '기타']
 
 def auto_transport_series(df, today):
-    """운송현황 자동 판정 (입력 항목 아님). 취소/입고완료 > ETA 경과(입항, 입고대기) > ETD 경과(운송중) > 선적예정.
+    """운송현황 자동 판정 (입력 항목 아님). 취소/도착 > ETA 경과('ETA n일 경과') > ETD 경과(운송중) > 선적예정.
     ETA 미정 건은 ETD 기준으로 운송중/선적예정."""
     if df.empty: return pd.Series([], dtype=object, index=df.index)
     t = pd.Timestamp(today)
@@ -936,7 +939,9 @@ def auto_transport_series(df, today):
     tbd = df['eta_tbd'].fillna(False).astype(bool) if 'eta_tbd' in df.columns else pd.Series(False, index=df.index)
     stt = df['status']
     conds = [stt == 'CANCELED', (stt == 'ARRIVED') | arr.notna(), (~tbd) & eta.notna() & (eta < t), etd.notna() & (etd <= t)]
-    return pd.Series(np.select(conds, ['취소', '입고완료', '입항(입고대기)', '운송중'], default='선적예정'), index=df.index)
+    out = pd.Series(np.select(conds, ['취소', '도착', '__late__', '운송중'], default='선적예정'), index=df.index)
+    days = (t - eta).dt.days.fillna(0).astype(int)
+    return out.mask(out == '__late__', 'ETA ' + days.astype(str) + '일 경과')
 
 def progress_candidate_mask(df, today):
     """progress_kind의 '대상 여부' 판정을 DataFrame 단위로 벡터 처리 (행마다 날짜 변환하던 것을 대체)"""
@@ -944,12 +949,12 @@ def progress_candidate_mask(df, today):
     no_arrival = pd.to_datetime(df['arrival_date'], errors='coerce').isna() if 'arrival_date' in df.columns else pd.Series(True, index=df.index)
     eta = pd.to_datetime(df['expected_date'], errors='coerce')
     tbd = df['eta_tbd'].fillna(False).astype(bool) if 'eta_tbd' in df.columns else pd.Series(False, index=df.index)
-    return (df['status'] == 'PENDING') & no_arrival & (tbd | (eta.notna() & (eta >= pd.Timestamp(today))))
+    return (df['status'] == 'PENDING') & no_arrival & (tbd | eta.notna())
 
 def _esc(v, default='-'):
     return _html.escape(str(v)) if pd.notna(v) and str(v).strip() else default
 
-STATUS_LABEL = {'PENDING': ('진행중', 'status-pending'), 'ARRIVED': ('입고완료', 'status-arrived'), 'CANCELED': ('취소', 'status-canceled')}
+STATUS_LABEL = {'PENDING': ('진행중', 'status-pending'), 'ARRIVED': ('도착', 'status-arrived'), 'CANCELED': ('취소', 'status-canceled')}
 
 def request_scroll_top():
     """다음 렌더에서 화면을 맨 위로 올리도록 요청 (탭/상세 화면으로 이동한 뒤에도 이전 스크롤 위치가 남는 문제 방지)"""
@@ -975,14 +980,15 @@ def _to_date(v):
     return None if pd.isna(d) else d.date()
 
 def progress_kind(r, today):
-    """수입진행상황 대상 판정. 대상이 아니면 None, 대상이면 '선적예정' 또는 '운송중'.
-    대상: 아직 입고되지 않았고(PENDING, 입고일 없음) ETA가 지나지 않은 건(ETA 미정 포함).
-    ETD(출항)가 오늘 이전이면 운송중, ETD가 앞으로이거나 없으면 선적예정."""
+    """수입진행상황 대상 판정. 대상이 아니면 None, 대상이면 '입고대기' / '운송중' / '선적예정'.
+    대상: 아직 도착 처리되지 않은 건(PENDING, 입고일 없음). ETA가 지났는데 입고가 입력되지 않은 건은 '입고대기'(경과일 표시).
+    그 외에는 ETD(출항)가 오늘 이전이면 운송중, ETD가 앞으로이거나 없으면 선적예정. ETA 미정 건도 포함."""
     if r.get('status') != 'PENDING' or _to_date(r.get('arrival_date')): return None
     tbd = r.get('eta_tbd')
     tbd = bool(tbd) if pd.notna(tbd) else False
     eta = _to_date(r.get('expected_date'))
-    if not tbd and (eta is None or eta < today): return None
+    if not tbd and eta is None: return None
+    if not tbd and eta < today: return '입고대기'
     etd = _to_date(r.get('etd'))
     return '운송중' if etd and etd <= today else '선적예정'
 
@@ -1010,6 +1016,7 @@ PROGRESS_CSS = """
 .pb-chip b { font-size:23px; margin-left:3px; }
 .pb-ship { background:rgba(250,176,5,.16) !important; border-color:rgba(250,176,5,.45) !important; }
 .pb-move { background:rgba(51,154,240,.16) !important; border-color:rgba(51,154,240,.45) !important; }
+.pb-wait { background:rgba(240,62,62,.14) !important; border-color:rgba(240,62,62,.45) !important; }
 .pb-dest { font-weight:700; font-size:23px; margin:22px 0 10px; }
 .pb-wrap { --pb-bg:#fff; overflow:auto; max-height:78vh; -webkit-overflow-scrolling:touch; margin-bottom:14px;
            border-left:1px solid rgba(135,142,149,.35); border-top:1px solid rgba(135,142,149,.35); }
@@ -1029,22 +1036,26 @@ table.pb th.c1, table.pb th.c2 { z-index:4; }
 table.pb td.prod, table.pb td.sz { background-color:var(--pb-bg); background-image:linear-gradient(rgba(135,142,149,.08),rgba(135,142,149,.08)); }
 table.pb td.sz { white-space:nowrap; }
 table.pb td.pb-q { font-weight:700; font-size:22px; font-variant-numeric:tabular-nums; white-space:nowrap; }
-td.pb-ship { background:rgba(250,176,5,.16); } td.pb-move { background:rgba(51,154,240,.16); }
+td.pb-ship { background:rgba(250,176,5,.16); } td.pb-move { background:rgba(51,154,240,.16); } td.pb-wait { background:rgba(240,62,62,.14); }
 .pb-dd { display:inline-block; margin-left:6px; padding:2px 10px; border-radius:999px; font-size:15px; font-weight:700; background:rgba(135,142,149,.2); }
 .pb-dd.soon { background:rgba(250,176,5,.3); color:#e67700; }
 .pb-dd.urgent { background:rgba(240,62,62,.2); color:#e03131; }
+.pb-dd.late { background:rgba(240,62,62,.28); color:#e03131; }
 .pb-card { border:1px solid rgba(135,142,149,.3); border-radius:10px; margin:0 0 10px; padding:12px 14px; }
 .pb-card .t { display:flex; justify-content:space-between; align-items:baseline; flex-wrap:wrap; gap:2px 8px; font-size:20px; margin-bottom:10px; }
 .pb-chips { display:flex; flex-wrap:wrap; gap:8px; }
 .pb-ch { padding:8px 12px; border-radius:8px; border:1px solid rgba(135,142,149,.25); font-size:18px; min-width:116px; }
-.pb-ch.pb-ship { background:rgba(250,176,5,.16); } .pb-ch.pb-move { background:rgba(51,154,240,.16); }
+.pb-ch.pb-ship { background:rgba(250,176,5,.16); } .pb-ch.pb-move { background:rgba(51,154,240,.16); } .pb-ch.pb-wait { background:rgba(240,62,62,.14); }
 .pb-ch .q { font-weight:700; margin-top:4px; font-size:20px; }
 </style>
 """
 
+PB_KIND_CLS = {'선적예정': 'pb-ship', '운송중': 'pb-move', '입고대기': 'pb-wait'}
+
 def _pb_dday(r, today):
     if r['tbd'] or r['eta'] is None: return ''
     d = (r['eta'] - today).days
+    if d < 0: return f"<span class='pb-dd late'>+{-d}일 경과</span>"
     cls = 'urgent' if d <= 7 else ('soon' if d <= 14 else '')
     return f"<span class='pb-dd {cls}'>{'오늘' if d == 0 else f'D-{d}'}</span>"
 
@@ -1077,7 +1088,7 @@ def progress_table_html(rows, today):
                 cells += "<td class='pb-q'></td>"
                 continue
             kinds = {r['kind'] for r in hit}
-            cls = ('pb-ship' if '선적예정' in kinds else 'pb-move') if len(kinds) == 1 else ''
+            cls = PB_KIND_CLS[next(iter(kinds))] if len(kinds) == 1 else ''
             unit = next((str(r['unit']).strip() for r in hit if pd.notna(r['unit']) and str(r['unit']).strip()), '')
             cells += f"<td class='pb-q {cls}'>{sum(r['qty'] for r in hit):,.0f}{(' ' + _html.escape(unit)) if unit else ''}</td>"
         out += f"<tr><td class='prod'>{_esc(name)}</td><td class='sz'>{_esc(size)}</td>{cells}</tr>"
@@ -1086,7 +1097,7 @@ def progress_table_html(rows, today):
 def progress_cards_html(rows, today):
     out = ""
     for (name, size), grp in _pb_groups(rows):
-        chips = "".join(f"<div class='pb-ch {'pb-ship' if r['kind'] == '선적예정' else 'pb-move'}'>"
+        chips = "".join(f"<div class='pb-ch {PB_KIND_CLS[r['kind']]}'>"
                         f"<div><b>{_pb_date_label(r)}</b>{_pb_dday(r, today)}</div><div class='q'>{_pb_qty(r)}</div></div>" for r in grp)
         out += (f"<div class='pb-card'><div class='t'><b>{_esc(name)} <span style='font-weight:400'>{_esc(size, '')}</span></b></div>"
                 f"<div class='pb-chips'>{chips}</div></div>")
@@ -1095,13 +1106,15 @@ def progress_cards_html(rows, today):
 def render_progress_board(rows, today, mobile):
     """수입진행상황: 요약 칩 + (PC) HTML 표 / (모바일) 카드. 착지가 여러 개면 착지별로 나눠서 보여준다."""
     n_ship = sum(1 for r in rows if r['kind'] == '선적예정')
-    n_move = len(rows) - n_ship
+    n_move = sum(1 for r in rows if r['kind'] == '운송중')
+    n_wait = len(rows) - n_ship - n_move
+    wait_chip = f"<span class='pb-chip pb-wait'>입고대기(ETA 경과) <b>{n_wait}</b></span>" if n_wait else ""
     units = {str(r['unit']).strip() for r in rows if pd.notna(r['unit']) and str(r['unit']).strip()}
     total = f"<span class='pb-chip'>총 수량 <b>{sum(r['qty'] for r in rows):,.0f}</b>{' ' + _html.escape(next(iter(units))) if len(units) == 1 else ''}</span>"
     try: dark = st.context.theme.type == 'dark'
     except Exception: dark = False
     st.markdown(PROGRESS_CSS + ("<style>.pb-wrap{--pb-bg:#0e1117}</style>" if dark else "") + f"<div class='pb-sum'><span class='pb-chip'>전체 <b>{len(rows)}</b>건</span>"
-                f"<span class='pb-chip pb-ship'>선적예정 <b>{n_ship}</b></span><span class='pb-chip pb-move'>운송중 <b>{n_move}</b></span>{total}</div>",
+                f"<span class='pb-chip pb-ship'>선적예정 <b>{n_ship}</b></span><span class='pb-chip pb-move'>운송중 <b>{n_move}</b></span>{wait_chip}{total}</div>",
                 unsafe_allow_html=True)
     dests = {str(r['dest']).strip() for r in rows if pd.notna(r['dest']) and str(r['dest']).strip()}
     render = progress_cards_html if mobile else progress_table_html
@@ -1552,7 +1565,8 @@ selected_tab = st.session_state['active_tab']
 # --- TAB 1: 수입진행상황 ---
 if selected_tab == MENU_OPTIONS[0]:
     st.markdown("### 수입 진행 현황판")
-    st.caption("선적예정·운송중인 건만 표시합니다. 입고완료 / ETA 경과 / 취소 건은 제외됩니다. "
+    st.caption("아직 도착 처리되지 않은 건을 표시합니다. ETA가 지났는데 입고가 입력되지 않은 건은 '입고대기'로 경과일과 함께 남고, "
+               "입고(실 입고일/수량)를 입력하면 도착으로 바뀌어 빠집니다. 도착 / 취소 건은 제외됩니다. "
                "(ETD가 오늘 이전이면 운송중, 이후면 선적예정)")
 
     df = get_schedule_data('import_schedules', 'ALL')
@@ -1669,76 +1683,113 @@ elif selected_tab == MENU_OPTIONS[1]:
             
     else: st.info("데이터가 없습니다.")
 
-# --- TAB 3: 수출 (Export) - Editable ---
+# --- TAB 3: 수출 (Export) ---
 elif selected_tab == MENU_OPTIONS[2]:
-    st.markdown("### 📤 수출 장부 (직접 입력 가능)")
-    st.info("💡 엑셀처럼 셀을 " + ("탭하여" if IS_MOBILE else "더블클릭하여") + " 내용을 수정하세요. 신규 건은 [신규 수출 등록] 버튼으로 항목별 입력창에서 등록합니다. '수출자(수입자)' 칸은 바이어 정보를 입력하면 됩니다." + (" (모바일은 핵심 항목만 표시)" if IS_MOBILE else ""))
-    
+    st.markdown("### 📤 수출 장부")
+    st.info("💡 " + ("'상세/수정'을 누르면" if IS_MOBILE else "행을 클릭하면") + " 해당 건을 항목별 입력창에서 수정할 수 있습니다. 신규 건은 [신규 수출 등록] 버튼으로 등록하세요. "
+            "'바이어(수입자)' 칸에는 바이어 정보를 입력하면 됩니다.")
+
     df_export = get_schedule_data('export_schedules', 'ALL')
-    
-    if not st.session_state.get('export_new_open', False):
+
+    def _xt(v): return '' if v is None or (not isinstance(v, str) and pd.isna(v)) else str(v)
+    def _xn(v):
+        try: return 0.0 if v is None or pd.isna(v) else float(v)
+        except (TypeError, ValueError): return 0.0
+    def _export_close():
+        st.session_state['export_mode'] = None
+        st.session_state['export_ver'] = st.session_state.get('export_ver', 0) + 1
+
+    export_mode = st.session_state.get('export_mode')      # None / 'new' / 수정 중인 id
+    export_ver = st.session_state.get('export_ver', 0)
+
+    if export_mode is None:
         if st.button("➕ 신규 수출 등록", type="primary"):
-            st.session_state['export_new_open'] = True
+            st.session_state['export_mode'] = 'new'
             st.rerun()
     else:
+        xd = {}
+        if export_mode != 'new':
+            hit = df_export[df_export['id'] == export_mode] if not df_export.empty else df_export
+            if hit.empty:
+                _export_close()
+                st.rerun()
+            xd = hit.iloc[0].to_dict()
+        kx = f"{export_ver}_{export_mode}"
         with st.container(border=True):
-            st.subheader("📝 신규 수출 등록")
+            st.subheader("📝 수출 건 수정" if xd else "📝 신규 수출 등록")
             # 품목 선택은 폼 밖에 둬서 선택 즉시 원산지/사이즈 기본값이 바뀌게 한다
             ex_p_df = get_products_df()
             ex_labels = {None: '(미지정)'}
             if not ex_p_df.empty:
                 for _, pr in ex_p_df.iterrows():
                     ex_labels[pr['ID']] = " · ".join(str(x) for x in (pr['품목코드'], pr['품목명'], pr['원산지'] if pd.notna(pr['원산지']) else '-', pr['사이즈'] if pd.notna(pr['사이즈']) else '-'))
-            ex_pid = st.selectbox("품목 (코드 · 품명 · 원산지 · 사이즈, 입력하여 검색)", list(ex_labels), format_func=ex_labels.get, key="ex_new_pid")
-            ex_row = ex_p_df[ex_p_df['ID'] == ex_pid].iloc[0] if ex_pid is not None and not ex_p_df.empty else None
-            ex_origin_def = str(ex_row['원산지']) if ex_row is not None and pd.notna(ex_row['원산지']) else ''
-            ex_size_def = str(ex_row['사이즈']) if ex_row is not None and pd.notna(ex_row['사이즈']) else ''
-            ex_unit_def = str(ex_row['단위']) if ex_row is not None and pd.notna(ex_row['단위']) else ''
+            cur_pid = xd.get('product_id')
+            cur_pid = None if cur_pid is None or pd.isna(cur_pid) else int(cur_pid)
+            if cur_pid is not None and cur_pid not in ex_labels: ex_labels[cur_pid] = f"(비활성/삭제된 품목 #{cur_pid})"
+            ex_keys = list(ex_labels)
+            ex_pid = st.selectbox("품목 (코드 · 품명 · 원산지 · 사이즈, 입력하여 검색)", ex_keys, index=ex_keys.index(cur_pid) if cur_pid in ex_keys else 0,
+                                  format_func=ex_labels.get, key=f"ex_pid_{kx}")
+            ex_row = ex_p_df[ex_p_df['ID'] == ex_pid].iloc[0] if ex_pid is not None and not ex_p_df.empty and (ex_p_df['ID'] == ex_pid).any() else None
+            same_prod = xd and ex_pid == cur_pid          # 저장된 품목 그대로면 저장된 값을, 품목을 바꾸면 그 품목의 기본값을 보여준다
+            ex_origin_def = _xt(xd.get('origin')) if same_prod else (_xt(ex_row['원산지']) if ex_row is not None else '')
+            ex_size_def = _xt(xd.get('size')) if same_prod else (_xt(ex_row['사이즈']) if ex_row is not None else '')
+            ex_unit_def = _xt(xd.get('unit')) if same_prod else (_xt(ex_row['단위']) if ex_row is not None else '')
 
-            with st.form("export_new_form", clear_on_submit=False):
+            with st.form(f"export_form_{kx}", clear_on_submit=False):
                 st.markdown("<div class='form-header'>기본 정보</div>", unsafe_allow_html=True)
                 c1, c2, c3 = st.columns(3)
-                x_ck = c1.text_input("CK 관리번호")
-                x_global = c2.text_input("글로벌 번호")
-                x_doojin = c3.text_input("두진 번호")
+                x_ck = c1.text_input("CK 관리번호", value=_xt(xd.get('ck_code')))
+                x_global = c2.text_input("글로벌 번호", value=_xt(xd.get('global_code')))
+                x_doojin = c3.text_input("두진 번호", value=_xt(xd.get('doojin_code')))
                 c1, c2, c3 = st.columns(3)
-                x_supplier = c1.text_input("바이어(수입자)")
-                x_origin = c2.text_input("원산지", value=ex_origin_def, key=f"ex_origin_{ex_pid}")
-                x_size = c3.text_input("사이즈", value=ex_size_def, key=f"ex_size_{ex_pid}")
+                x_supplier = c1.text_input("바이어(수입자)", value=_xt(xd.get('supplier')))
+                x_origin = c2.text_input("원산지", value=ex_origin_def, key=f"ex_origin_{kx}_{ex_pid}")
+                x_size = c3.text_input("사이즈", value=ex_size_def, key=f"ex_size_{kx}_{ex_pid}")
 
                 st.markdown("<div class='form-header'>수량 및 금액</div>", unsafe_allow_html=True)
                 c1, c2, c3, c4 = st.columns(4)
-                x_packing = c1.text_input("Packing")
-                x_qty = c2.number_input("수량", value=0.0)
-                x_unit = c3.text_input("수량 단위", value=ex_unit_def, key=f"ex_unit_{ex_pid}", placeholder="CTN")
-                x_price = c4.number_input("단가 (USD)", value=0.0, step=0.01, format="%.2f")
+                x_packing = c1.text_input("Packing", value=_xt(xd.get('packing')))
+                x_qty = c2.number_input("수량", value=_xn(xd.get('quantity')))
+                x_unit = c3.text_input("수량 단위", value=ex_unit_def, key=f"ex_unit_{kx}_{ex_pid}", placeholder="CTN")
+                x_price = c4.number_input("단가 (USD)", value=_xn(xd.get('unit_price')), step=0.01, format="%.2f")
                 c1, c2 = st.columns(2)
-                x_unit2 = c1.text_input("단가 단위", value="kg")
-                x_amount = c2.number_input("오픈 금액", value=0.0)
+                x_unit2 = c1.text_input("단가 단위", value=_xt(xd.get('unit2')) or "kg")
+                x_amount = c2.number_input("오픈 금액", value=_xn(xd.get('open_amount')))
 
                 st.markdown("<div class='form-header'>결제 / 서류</div>", unsafe_allow_html=True)
                 c1, c2, c3 = st.columns(3)
-                x_tt = c1.text_input("T/T 여부")
-                x_bank = c2.text_input("은행")
-                x_lc = c3.text_input("L/C No.")
+                x_tt = c1.text_input("T/T 여부", value=_xt(xd.get('tt_check')))
+                x_bank = c2.text_input("은행", value=_xt(xd.get('bank')))
+                x_lc = c3.text_input("L/C No.", value=_xt(xd.get('lc_no')))
                 c1, c2 = st.columns(2)
-                x_inv = c1.text_input("Invoice No.")
-                x_bl = c2.text_input("B/L No.")
+                x_inv = c1.text_input("Invoice No.", value=_xt(xd.get('invoice_no')))
+                x_bl = c2.text_input("B/L No.", value=_xt(xd.get('bl_no')))
 
                 st.markdown("<div class='form-header'>일정 및 상태</div>", unsafe_allow_html=True)
                 c1, c2, c3 = st.columns(3)
-                x_etd = c1.date_input("ETD (출항)", value=None)
-                x_eta = c2.date_input("ETA (도착 예정일)", value=None)
-                x_status = c3.selectbox("상태", ["PENDING", "ARRIVED", "CANCELED"])
-                x_note = st.text_area("비고 / 메모", height=80)
+                x_etd = c1.date_input("ETD (출항)", value=_to_date(xd.get('etd')))
+                x_eta = c2.date_input("ETA (도착 예정일)", value=_to_date(xd.get('expected_date')))
+                status_opts = ["PENDING", "ARRIVED", "CANCELED"]
+                cur_status = xd.get('status') if xd.get('status') in status_opts else "PENDING"
+                x_status = c3.selectbox("상태", status_opts, index=status_opts.index(cur_status))
+                x_note = st.text_area("비고 / 메모", value=_xt(xd.get('note')), height=80)
 
-                sc1, sc2 = st.columns([4, 1])
+                sc1, sc2, sc3 = st.columns([4, 1, 1]) if xd else (*st.columns([4, 1]), None)
                 submitted = sc1.form_submit_button("💾 수출 건 저장", type="primary", use_container_width=True)
                 cancelled = sc2.form_submit_button("취소", use_container_width=True)
+                deleted = sc3.form_submit_button("🗑️ 삭제", use_container_width=True) if sc3 is not None else False
 
             if cancelled:
-                st.session_state['export_new_open'] = False
+                _export_close()
                 st.rerun()
+            if deleted:
+                ok, msg = delete_schedule(xd['id'], 'export_schedules')
+                if ok:
+                    _export_close()
+                    st.toast("수출 건이 삭제되었습니다.")
+                    st.rerun()
+                else:
+                    st.error(f"삭제 실패: {msg}")
             if submitted:
                 ok, msg = save_schedule({
                     'product_id': ex_pid, 'ck_code': x_ck, 'global_code': x_global, 'doojin_code': x_doojin,
@@ -1747,57 +1798,43 @@ elif selected_tab == MENU_OPTIONS[2]:
                     'open_amount': x_amount, 'tt_check': x_tt, 'bank': x_bank, 'lc_no': x_lc,
                     'invoice_no': x_inv, 'bl_no': x_bl, 'etd': x_etd, 'expected_date': x_eta,
                     'status': x_status, 'note': x_note,
-                }, None, 'export_schedules')
+                }, xd.get('id') if xd else None, 'export_schedules')
                 if ok:
-                    st.session_state['export_new_open'] = False
-                    st.toast("수출 건이 등록되었습니다.")
+                    _export_close()
+                    st.toast("수출 건이 수정되었습니다." if xd else "수출 건이 등록되었습니다.")
                     st.rerun()
                 else:
                     st.error(f"저장 실패: {msg}")
 
     if not df_export.empty:
-        ui_cols = [
-            'id', 'ck_code', 'global_code', 'doojin_code', 'supplier', 'origin', 'product_name', 'size', 'packing',
-            'quantity', 'unit', 'unit_price', 'unit2', 'open_amount', 'tt_check', 'bank', 'lc_no', 
-            'invoice_no', 'bl_no', 'etd', 'expected_date', 'status', 'note'
+        kw_ex = st.text_input("🔍 검색 (CK, 품명, 바이어, Invoice 등)", key="export_search")
+        view_ex = df_export[keyword_mask(df_export, kw_ex)] if str(kw_ex or '').strip() else df_export
+
+        EXPORT_VIEW = [
+            ('ck_code', 'CK 관리번호', 'text'), ('global_code', '글로벌', 'text'), ('doojin_code', '두진', 'text'),
+            ('supplier', '바이어(수입자)', 'text'), ('origin', '원산지', 'text'), ('product_name', '품명', 'text'),
+            ('size', '사이즈', 'text'), ('packing', 'Packing', 'text'), ('quantity', '수량', '%.0f'), ('unit', '단위', 'text'),
+            ('unit_price', '단가(USD)', '%.2f'), ('open_amount', '오픈금액', '%.2f'), ('invoice_no', 'Invoice', 'text'),
+            ('bl_no', 'B/L', 'text'), ('etd', 'ETD', 'date'), ('expected_date', 'ETA', 'date'), ('status_kr', '상태', 'text'),
+            ('note', '비고', 'text'),
         ]
-        ui_cols = [c for c in ui_cols if c in df_export.columns]
-        
-        edited_df = st.data_editor(
-            df_export,
-            column_config={
-                "id": st.column_config.NumberColumn("ID", disabled=True, width="small"),
-                "supplier": st.column_config.TextColumn("바이어(수입자)"),
-                "product_name": st.column_config.TextColumn("품명 (수정불가, ID로 관리)", disabled=True),
-                "expected_date": st.column_config.DateColumn("ETA", format="YYYY-MM-DD"),
-                "etd": st.column_config.DateColumn("ETD", format="YYYY-MM-DD"),
-            },
-            column_order=(['supplier', 'product_name', 'size', 'quantity', 'unit_price', 'expected_date', 'status'] if IS_MOBILE else None),
-            hide_index=True,
-            use_container_width=True,
-            num_rows="fixed",
-            key="export_editor"
+        view_ex = view_ex.assign(status_kr=view_ex['status'].map({k: v[0] for k, v in STATUS_LABEL.items()}).fillna(view_ex['status']))
+        ex_view = [v for v in EXPORT_VIEW if v[0] in view_ex.columns]
+        if IS_MOBILE:
+            ex_view = [v for v in ex_view if v[0] in ('supplier', 'product_name', 'size', 'quantity', 'expected_date', 'status_kr')]
+        ex_cfg = {c: (st.column_config.TextColumn(lbl) if fmt == 'text'
+                      else st.column_config.DateColumn(lbl, format="YYYY-MM-DD") if fmt == 'date'
+                      else st.column_config.NumberColumn(lbl, format=fmt)) for c, lbl, fmt in ex_view}
+        st.caption(f"총 {len(view_ex)}건")
+        ex_event = st.dataframe(
+            view_ex[[c for c, _, _ in ex_view]], column_config=ex_cfg, hide_index=True, use_container_width=True,
+            height=500, on_select="rerun", selection_mode="single-row", key=f"export_df_{export_ver}",
         )
-        
-        if st.button("💾 변경사항 저장 (수출)"):
-            diff_count = 0
-            for index, row in edited_df.iterrows():
-                orig_row = df_export[df_export['id'] == row['id']].iloc[0]
-                changed = {}
-                for col in ui_cols:
-                    if col == 'product_name': continue 
-                    if str(row[col]) != str(orig_row[col]):
-                        changed[col] = row[col]
-                
-                if changed:
-                    save_schedule(changed, row['id'], 'export_schedules')
-                    diff_count += 1
-            
-            if diff_count > 0:
-                st.success(f"{diff_count}건 저장 완료!")
-                time.sleep(1)
-                st.rerun()
-            else: st.info("변경 사항이 없습니다.")
+        if ex_event.selection.rows:
+            st.session_state['export_mode'] = int(view_ex.iloc[ex_event.selection.rows[0]]['id'])
+            st.session_state['export_ver'] = export_ver + 1
+            request_scroll_top()
+            st.rerun()
     else: st.warning("등록된 수출 건이 없습니다.")
 
 # --- TAB 4: 삼각무역 (Triangular) - Tag Management ---
@@ -2178,59 +2215,42 @@ elif selected_tab == MENU_OPTIONS[4]:
                     sel_pid = None
                     st.info("품명을 입력/선택하면 품목코드가 자동으로 매칭됩니다.")
 
-                # [통관 / 수입신고] 행 추가·삭제 버튼이 필요해서 st.form 밖에 둔다. 아래 '정보 저장' 때 함께 저장된다.
-                st.markdown("<div class='form-header'>통관 정보 (1건 기본, 필요하면 행 추가)</div>", unsafe_allow_html=True)
-                clr_data = st.session_state['clearance_list']
-                clr_cnt_key = f"clr_cnt_{rec_key}"
-                st.session_state[clr_cnt_key] = max(st.session_state.get(clr_cnt_key, 1), len(clr_data), 1)
-                new_clr_list = []
-                for i in range(st.session_state[clr_cnt_key]):
-                    def_date = None; def_qty = 0.0; def_rate = 0.0
-                    if i < len(clr_data):
-                        try:
-                            if clr_data[i].get('date'): def_date = datetime.strptime(clr_data[i]['date'], '%Y-%m-%d').date()
-                            def_qty = float(clr_data[i].get('qty', 0))
-                            def_rate = float(clr_data[i].get('rate', 0))
-                        except: pass
-                    cc1, cc2, cc3 = st.columns(3)
-                    cd = cc1.date_input(f"통관일자 #{i+1}", value=def_date, key=f"clr_d_{rec_key}_{i}")
-                    cq = cc2.number_input(f"수량 #{i+1}", value=def_qty, key=f"clr_q_{rec_key}_{i}")
-                    cr = cc3.number_input(f"환율 #{i+1}", value=def_rate, key=f"clr_r_{rec_key}_{i}")
-                    if cd or cq > 0: new_clr_list.append({"date": str(cd) if cd else None, "qty": cq, "rate": cr})
-                cb1, cb2, _cb3 = st.columns([1, 1, 2])
-                if cb1.button("➕ 통관 행 추가", key=f"clr_add_{rec_key}", use_container_width=True):
-                    st.session_state[clr_cnt_key] += 1
-                    st.rerun()
-                if st.session_state[clr_cnt_key] > 1 and cb2.button("➖ 마지막 행 삭제", key=f"clr_del_{rec_key}", use_container_width=True):
-                    st.session_state[clr_cnt_key] -= 1
-                    st.rerun()
+                def _finish_import_save(succ, msg):
+                    if succ:
+                        _pat = re.compile(rf"^(clr_[dqr]|decl_[dn]|clr_cnt|decl_cnt)_{re.escape(str(rec_key))}(_|$)")
+                        for _k in [k for k in st.session_state if _pat.match(str(k))]:
+                            st.session_state.pop(_k, None)
+                        st.success(msg)
+                        st.session_state['m_show_form'] = False
+                        request_scroll_top()
+                        time.sleep(1)
+                        st.rerun()
+                    else: st.error(f"저장 실패: {msg}")
 
-                st.markdown("<div class='form-header'>수입신고 정보 (1건 기본, 필요하면 행 추가)</div>", unsafe_allow_html=True)
-                decl_data = st.session_state['declaration_list']
-                decl_cnt_key = f"decl_cnt_{rec_key}"
-                st.session_state[decl_cnt_key] = max(st.session_state.get(decl_cnt_key, 1), len(decl_data), 1)
-                new_decl_list = []
-                for i in range(st.session_state[decl_cnt_key]):
-                    d_def_date = None; d_def_no = ""
-                    if i < len(decl_data):
-                        try:
-                            if decl_data[i].get('date'): d_def_date = datetime.strptime(decl_data[i]['date'], '%Y-%m-%d').date()
-                            d_def_no = decl_data[i].get('no', "")
-                        except: pass
-                    dc1, dc2 = st.columns(2)
-                    dd = dc1.date_input(f"신고일 #{i+1}", value=d_def_date, key=f"decl_d_{rec_key}_{i}")
-                    dn = dc2.text_input(f"신고번호 #{i+1}", value=d_def_no, key=f"decl_n_{rec_key}_{i}")
-                    if dd or dn: new_decl_list.append({"date": str(dd) if dd else None, "no": dn})
-                db1, db2, _db3 = st.columns([1, 1, 2])
-                if db1.button("➕ 신고 행 추가", key=f"decl_add_{rec_key}", use_container_width=True):
-                    st.session_state[decl_cnt_key] += 1
-                    st.rerun()
-                if st.session_state[decl_cnt_key] > 1 and db2.button("➖ 마지막 행 삭제", key=f"decl_del_{rec_key}", use_container_width=True):
-                    st.session_state[decl_cnt_key] -= 1
-                    st.rerun()
+                # 입고수량을 0으로 수정한 건: 상태를 어떻게 할지 확인 후 저장
+                _pend = st.session_state.get('arrival_zero_pending')
+                if _pend and _pend['sid'] == (data.get('id') if edit_mode == 'edit' else None):
+                    with st.container(border=True):
+                        st.warning("실 입고 수량을 0으로 수정했습니다. 이 건의 상태를 어떻게 할까요? (아직 저장되지 않았습니다)")
+                        zb1, zb2, zb3 = st.columns(3)
+                        _choice = None
+                        if zb1.button("↩️ 진행중으로 되돌리기 (실 입고일도 삭제)", use_container_width=True, key=f"zero_pending_{rec_key}"): _choice = 'PENDING'
+                        if zb2.button("✅ 도착 상태 유지", use_container_width=True, key=f"zero_arrived_{rec_key}"): _choice = 'ARRIVED'
+                        if zb3.button("취소 (저장 안 함)", use_container_width=True, key=f"zero_cancel_{rec_key}"):
+                            st.session_state.pop('arrival_zero_pending', None)
+                            st.rerun()
+                        if _choice:
+                            _sd = dict(_pend['data'])
+                            _sd['status'] = _choice
+                            if _choice == 'PENDING': _sd['arrival_date'] = None
+                            st.session_state.pop('arrival_zero_pending', None)
+                            _ok, _msg = save_schedule(_sd, _pend['sid'])
+                            _finish_import_save(_ok, _msg)
+                elif _pend:
+                    st.session_state.pop('arrival_zero_pending', None)
 
                 with st.form(f"detail_form_{rec_key}"):
-                    ft1, ft2, ft3, ft4 = st.tabs(["기본/계약", "물류/일정", "결제/L/C", "비고/상태"])
+                    ft1, ft2, ft3, ft4 = st.tabs(["기본/계약", "물류/일정", "결제/L/C", "통관/기타"])
 
                     with ft1:
                         st.markdown("<div class='form-header'>기본 식별 정보</div>", unsafe_allow_html=True)
@@ -2334,16 +2354,45 @@ elif selected_tab == MENU_OPTIONS[4]:
                         avg_exchange_rate = c2.number_input("평균환율", value=float(data.get('avg_exchange_rate') or 0.0))
 
                     with ft4:
+                        st.markdown("<div class='form-header'>통관 정보</div>", unsafe_allow_html=True)
+                        clr_data = st.session_state['clearance_list']
+                        new_clr_list = []
+                        for i in range(max(1, len(clr_data))):      # 기본 1줄 (이미 여러 건이 저장된 경우는 유실되지 않도록 그 개수만큼 표시)
+                            def_date = None; def_qty = 0.0; def_rate = 0.0
+                            if i < len(clr_data):
+                                try:
+                                    if clr_data[i].get('date'): def_date = datetime.strptime(clr_data[i]['date'], '%Y-%m-%d').date()
+                                    def_qty = float(clr_data[i].get('qty', 0))
+                                    def_rate = float(clr_data[i].get('rate', 0))
+                                except: pass
+                            cc1, cc2, cc3 = st.columns(3)
+                            cd = cc1.date_input(f"통관일자 #{i+1}", value=def_date, key=f"clr_d_{rec_key}_{i}")
+                            cq = cc2.number_input(f"수량 #{i+1}", value=def_qty, key=f"clr_q_{rec_key}_{i}")
+                            cr = cc3.number_input(f"환율 #{i+1}", value=def_rate, key=f"clr_r_{rec_key}_{i}")
+                            if cd or cq > 0: new_clr_list.append({"date": str(cd) if cd else None, "qty": cq, "rate": cr})
+
+                        st.markdown("<div class='form-header'>수입신고 정보</div>", unsafe_allow_html=True)
+                        decl_data = st.session_state['declaration_list']
+                        new_decl_list = []
+                        for i in range(max(1, len(decl_data))):
+                            d_def_date = None; d_def_no = ""
+                            if i < len(decl_data):
+                                try:
+                                    if decl_data[i].get('date'): d_def_date = datetime.strptime(decl_data[i]['date'], '%Y-%m-%d').date()
+                                    d_def_no = decl_data[i].get('no', "")
+                                except: pass
+                            dc1, dc2 = st.columns(2)
+                            dd = dc1.date_input(f"신고일 #{i+1}", value=d_def_date, key=f"decl_d_{rec_key}_{i}")
+                            dn = dc2.text_input(f"신고번호 #{i+1}", value=d_def_no, key=f"decl_n_{rec_key}_{i}")
+                            if dd or dn: new_decl_list.append({"date": str(dd) if dd else None, "no": dn})
+
                         st.markdown("---")
                         note = st.text_area("비고 / 메모", value=data.get('note', ''), height=100)
                     
-                        st.markdown("##### 🏁 진행 상태 설정")
+                        # 진행 상태는 입력하지 않는다: 실 입고일이 있으면 ARRIVED(재고 자동 등록), 없으면 PENDING. 취소 처리된 건은 그대로 유지.
                         curr_status = data.get('status', 'PENDING')
-                        status = st.radio("상태", ["PENDING", "ARRIVED", "CANCELED"], index=["PENDING", "ARRIVED", "CANCELED"].index(curr_status), horizontal=True)
-                        st.caption("💡 PENDING 상태인 건은 품목/사이즈가 일치하면 재고장 화면에 '입고예정'으로 자동 표시됩니다.")
-
-                        if status == 'ARRIVED' and curr_status != 'ARRIVED':
-                             st.warning("⚠️ 'ARRIVED'로 저장 시 자동으로 재고 테이블에 등록됩니다.")
+                        st.caption("🏁 진행 상태는 입력하지 않습니다. ETD/ETA 기준으로 장부 상세·수입진행상황에 자동 표시되고(ETA 경과 시 경과일 표시), "
+                                   "'실 입고일' 또는 '실 입고 수량'을 입력하고 저장하면 도착으로 바뀝니다. (재고장 연동은 현재 중단 상태)")
 
                     st.markdown("---")
                     c_submit, c_del = st.columns([4, 1])
@@ -2386,21 +2435,18 @@ elif selected_tab == MENU_OPTIONS[4]:
                                 'payment_date': payment_date, 'payment_amount': payment_amount, 'exchange_rate': exchange_rate,
                                 'balance': balance, 'avg_exchange_rate': avg_exchange_rate,
                                 'trade_terms': trade_terms, 'freight': freight if trade_terms == 'FOB' else 0,
-                                'note': note, 'status': status,
+                                'note': note, 'status': ('PENDING' if curr_status == 'PENDING' and not (arrival_date or actual_in_qty > 0) else ('ARRIVED' if curr_status in ('PENDING', 'ARRIVED') else curr_status)),
                                 'clearance_info': new_clr_list, 'declaration_info': new_decl_list
                             }
                             sid = data.get('id') if edit_mode == 'edit' else None
-                            succ, msg = save_schedule(save_data, sid)
-                            if succ:
-                                _pat = re.compile(rf"^(clr_[dqr]|decl_[dn]|clr_cnt|decl_cnt)_{re.escape(str(rec_key))}(_|$)")
-                                for _k in [k for k in st.session_state if _pat.match(str(k))]:
-                                    st.session_state.pop(_k, None)
-                                st.success(msg)
-                                st.session_state['m_show_form'] = False
-                                request_scroll_top()
-                                time.sleep(1)
+                            _prev_in = data.get('actual_in_qty')
+                            _prev_in = float(_prev_in) if _prev_in is not None and pd.notna(_prev_in) else 0.0
+                            if edit_mode == 'edit' and curr_status == 'ARRIVED' and _prev_in > 0 and not actual_in_qty:
+                                # 입고수량을 0으로 고치는 경우에만 상태 변경 여부를 물어본다 (저장은 확인 후)
+                                st.session_state['arrival_zero_pending'] = {'sid': sid, 'data': save_data}
                                 st.rerun()
-                            else: st.error(f"저장 실패: {msg}")
+                            succ, msg = save_schedule(save_data, sid)
+                            _finish_import_save(succ, msg)
                 
                     with c_del:
                         if edit_mode == 'edit':
