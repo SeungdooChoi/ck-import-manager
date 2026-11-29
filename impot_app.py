@@ -193,6 +193,10 @@ try:
                 );
             """))
 
+            # 삼각무역: 결제 정보 여러 건(결제일/결제금액/환율)과 비고
+            s.execute(text("ALTER TABLE triangular_trades ADD COLUMN IF NOT EXISTS payments JSONB;"))
+            s.execute(text("ALTER TABLE triangular_trades ADD COLUMN IF NOT EXISTS note TEXT;"))
+
             # 4. 로그인/접근권한 (재고장 앱과 users 테이블을 공유) — 재고장의 session_token과
             # 충돌하지 않도록 이 앱 전용 세션 컬럼(import_session_token 등)을 별도로 둔다.
             try:
@@ -747,12 +751,12 @@ def get_all_triangular_trades():
         with conn.session as s:
             df = pd.DataFrame(s.execute(text("""
                 SELECT t.id, t.import_id, t.ck_code, t.origin, t.product_name, t.importer, t.size, t.packing,
-                       t.open_qty, t.unit, t.open_amount, t.invoice_no, t.eta, t.payment_date, t.payment_amount, t.exchange_rate
+                       t.open_qty, t.unit, t.open_amount, t.invoice_no, t.eta, t.payment_date, t.payment_amount, t.exchange_rate, t.note
                 FROM triangular_trades t ORDER BY t.id DESC
             """)).fetchall())
             if not df.empty:
                 df.columns = ['ID', '수입ID', 'CK관리번호', '원산지', '품명', '수입자', '사이즈', 'Packing',
-                              '오픈수량', '단위', '오픈금액', 'InvoiceNo', 'ETA', '결제일', '결제금액', '환율']
+                              '오픈수량', '단위', '오픈금액', 'InvoiceNo', 'ETA', '결제일(최근)', '결제금액(합계)', '환율(평균)', '비고']
             return df
     except Exception: return pd.DataFrame()
 
@@ -761,8 +765,24 @@ def save_triangular_trade(data, target_id=None):
     try:
         with conn.session as s:
             cols = ['import_id', 'ck_code', 'importer', 'origin', 'product_name', 'size', 'packing', 
-                    'open_qty', 'unit', 'open_amount', 'invoice_no', 'eta', 'payment_date', 'payment_amount', 'exchange_rate']
-            
+                    'open_qty', 'unit', 'open_amount', 'invoice_no', 'eta', 'payment_date', 'payment_amount', 'exchange_rate',
+                    'note', 'payments']
+
+            # 결제는 여러 건(payments)으로 저장하고, 기존 단일 컬럼은 요약값(최근 결제일/합계/가중평균 환율)으로 맞춘다
+            pays = [p for p in (data.get('payments') or []) if isinstance(p, dict)]
+            data = dict(data)
+            if pays:
+                tot = sum(float(p.get('amount') or 0) for p in pays)
+                dates = [p['date'] for p in pays if p.get('date')]
+                rates = [(float(p.get('amount') or 0), float(p.get('rate') or 0)) for p in pays if float(p.get('rate') or 0) > 0]
+                w = sum(a for a, _ in rates)
+                data['payment_date'] = max(dates) if dates else None
+                data['payment_amount'] = tot
+                data['exchange_rate'] = (sum(a * r for a, r in rates) / w) if w > 0 else (rates[-1][1] if rates else 0)
+            else:
+                data['payment_date'], data['payment_amount'], data['exchange_rate'] = None, 0, 0
+            data['payments'] = pays
+
             params = {}
             for k in cols:
                 val = data.get(k)
@@ -771,12 +791,14 @@ def save_triangular_trade(data, target_id=None):
                     except: params[k] = 0.0
                 elif k in ['eta', 'payment_date']:
                     params[k] = val if val else None
+                elif k == 'payments':
+                    params[k] = json.dumps(val or [], ensure_ascii=False)
                 else:
                     params[k] = val if val else None
 
             if target_id:
                 # Update
-                set_clause = ", ".join([f"{c} = :{c}" for c in cols])
+                set_clause = ", ".join([f"{c} = CAST(:{c} AS JSONB)" if c == 'payments' else f"{c} = :{c}" for c in cols])
                 sql = f"UPDATE triangular_trades SET {set_clause} WHERE id = :id"
                 params['id'] = target_id
                 s.execute(text(sql), params)
@@ -784,7 +806,7 @@ def save_triangular_trade(data, target_id=None):
             else:
                 # Insert
                 col_str = ", ".join(cols)
-                val_str = ", ".join([f":{c}" for c in cols])
+                val_str = ", ".join([f"CAST(:{c} AS JSONB)" if c == 'payments' else f":{c}" for c in cols])
                 s.execute(text(f"INSERT INTO triangular_trades ({col_str}) VALUES ({val_str})"), params)
                 msg = "등록 완료"
                 
@@ -1770,7 +1792,16 @@ elif selected_tab == MENU_OPTIONS[3]:
             view_df = all_tri_df
             if search_tri:
                 view_df = view_df[keyword_mask(view_df, search_tri)]
-            st.dataframe(view_df, use_container_width=True, hide_index=True)
+            st.caption("💡 행을 클릭하면 아래 수정 화면으로 이동합니다.")
+            tri_ev = st.dataframe(view_df, use_container_width=True, hide_index=True, on_select="rerun",
+                                  selection_mode="single-row", key=f"tri_overview_df_{st.session_state.get('tri_ov_ver', 0)}")
+            if tri_ev.selection.rows:
+                pick = view_df.iloc[tri_ev.selection.rows[0]]
+                st.session_state['tri_selected_imp_id'] = int(pick['수입ID'])
+                st.session_state['tri_edit_id'] = int(pick['ID'])
+                st.session_state['tri_form_ver'] = st.session_state.get('tri_form_ver', 0) + 1
+                st.session_state['tri_ov_ver'] = st.session_state.get('tri_ov_ver', 0) + 1
+                st.rerun()
 
     col_sel, col_detail = st.columns([1, 2])
 
@@ -1802,23 +1833,36 @@ elif selected_tab == MENU_OPTIONS[3]:
 
             if 'tri_edit_id' not in st.session_state: st.session_state['tri_edit_id'] = 'NEW'
 
+            def _tri_pay_summary(r):
+                pays = [x for x in parse_json_field(r.get('payments')) if isinstance(x, dict)]
+                if not pays:
+                    amt = r.get('payment_amount')
+                    return "결제 -" if pd.isna(amt) or not float(amt or 0) else f"결제 {float(amt):,.2f}"
+                return f"결제 {len(pays)}회 · 합계 {sum(float(x.get('amount') or 0) for x in pays):,.2f}"
+
             if not tri_df.empty:
                 st.markdown("#### 3. 등록된 부가 정보 목록")
                 for _, trow in tri_df.iterrows():
+                    editing = st.session_state['tri_edit_id'] == trow['id']
                     with st.container(border=True):
                         cc1, cc2, cc3 = st.columns([3, 1, 1])
-                        cc1.markdown(f"**수입자:** {trow.get('importer') or '-'} | **Invoice:** {trow.get('invoice_no') or '-'} | **ETA:** {trow.get('eta') or '-'}")
+                        memo = str(trow.get('note') or '').strip()
+                        cc1.markdown(f"{'✏️ ' if editing else ''}**수입자:** {trow.get('importer') or '-'} | **Invoice:** {trow.get('invoice_no') or '-'} | **ETA:** {trow.get('eta') or '-'}  \n"
+                                     f"{_tri_pay_summary(trow)}" + (f" | 📝 {memo}" if memo else ""))
                         if cc2.button("수정", key=f"tri_edit_{trow['id']}", use_container_width=True):
                             st.session_state['tri_edit_id'] = trow['id']
+                            st.session_state['tri_form_ver'] = st.session_state.get('tri_form_ver', 0) + 1
                             st.rerun()
                         if cc3.button("삭제", key=f"tri_del_{trow['id']}", use_container_width=True):
                             ok, msg = delete_triangular_trade(trow['id'])
                             if ok:
                                 st.session_state['tri_edit_id'] = 'NEW'
+                                st.session_state['tri_form_ver'] = st.session_state.get('tri_form_ver', 0) + 1
                                 st.rerun()
                             else: st.error(msg)
                 if st.button("➕ 새 부가 정보 추가", use_container_width=True):
                     st.session_state['tri_edit_id'] = 'NEW'
+                    st.session_state['tri_form_ver'] = st.session_state.get('tri_form_ver', 0) + 1
                     st.rerun()
 
             edit_id = st.session_state['tri_edit_id']
@@ -1830,73 +1874,86 @@ elif selected_tab == MENU_OPTIONS[3]:
             action_txt = "수정" if existing_data else "신규 등록"
             st.markdown(f"#### 4. 삼각무역 부가 정보 ({action_txt})")
 
-            with st.form(f"add_tri_tag_form_{edit_id}"):
-                st.caption(f"이 수입 건에 대한 부가 정보를 {action_txt}합니다.")
-                
-                # 값 초기화 로직
-                val_importer = existing_data.get('importer', '') if existing_data else ''
-                val_size = existing_data.get('size', '') if existing_data else ''
-                val_packing = existing_data.get('packing', '') if existing_data else ''
-                
-                val_qty = float(existing_data.get('open_qty', 0)) if existing_data else 0.0
-                val_unit = existing_data.get('unit', '') if existing_data else ''
-                val_amt = float(existing_data.get('open_amount', 0)) if existing_data else 0.0
-                
-                val_inv = existing_data.get('invoice_no', '') if existing_data else ''
-                val_eta = safe_date_parse(existing_data.get('eta')) if existing_data and existing_data.get('eta') else None
-                if val_eta: val_eta = datetime.strptime(val_eta, '%Y-%m-%d')
-                
-                val_pay_dt = safe_date_parse(existing_data.get('payment_date')) if existing_data and existing_data.get('payment_date') else None
-                if val_pay_dt: val_pay_dt = datetime.strptime(val_pay_dt, '%Y-%m-%d')
-                
-                val_pay_amt = float(existing_data.get('payment_amount', 0)) if existing_data else 0.0
-                val_ex_rate = float(existing_data.get('exchange_rate', 0)) if existing_data else 0.0
+            # 결제 행 추가/삭제 버튼이 필요해서 st.form을 쓰지 않고 일반 위젯으로 구성한다.
+            # 위젯 키에 버전/대상 id를 넣어, 다른 건으로 전환하거나 저장한 뒤에는 입력값이 새로 초기화된다.
+            kp = f"tri_{st.session_state.get('tri_form_ver', 0)}_{selected_imp_id}_{edit_id}"
+            ed = existing_data or {}
 
-                c1, c2, c3 = st.columns(3)
-                in_ck = c1.text_input("CK관리번호 (자동)", value=target_row.get('ck_code') or '', disabled=True)
-                in_og = c2.text_input("원산지 (자동)", value=target_row.get('origin') or '', disabled=True)
-                in_pn = c3.text_input("품명 (자동)", value=target_row.get('product_name') or '', disabled=True)
+            def _txt(v): return '' if v is None or (not isinstance(v, str) and pd.isna(v)) else str(v)
+            def _num(v):
+                try: return 0.0 if v is None or pd.isna(v) else float(v)
+                except (TypeError, ValueError): return 0.0
 
-                c1, c2, c3 = st.columns(3)
-                in_importer = c1.text_input("수입자", value=val_importer, placeholder="Buyer 입력")
-                in_size = c2.text_input("사이즈", value=val_size)
-                in_packing = c3.text_input("Packing", value=val_packing)
-                
-                c1, c2, c3 = st.columns(3)
-                in_qty = c1.number_input("오픈수량", value=val_qty)
-                in_unit = c2.text_input("단위", value=val_unit)
-                in_amt = c3.number_input("오픈금액", value=val_amt)
-                
-                c1, c2 = st.columns(2)
-                in_inv = c1.text_input("Invoice No.", value=val_inv)
-                in_eta = c2.date_input("ETA", value=val_eta)
-                
-                c1, c2, c3 = st.columns(3)
-                in_pay_dt = c1.date_input("결제일", value=val_pay_dt)
-                in_pay_amt = c2.number_input("결제금액", value=val_pay_amt)
-                in_ex_rate = c3.number_input("환율", value=val_ex_rate)
+            st.caption(f"이 수입 건에 대한 부가 정보를 {action_txt}합니다.")
+            c1, c2, c3 = st.columns(3)
+            c1.text_input("CK관리번호 (자동)", value=target_row.get('ck_code') or '', disabled=True, key=f"{kp}_ck")
+            c2.text_input("원산지 (자동)", value=target_row.get('origin') or '', disabled=True, key=f"{kp}_og")
+            c3.text_input("품명 (자동)", value=target_row.get('product_name') or '', disabled=True, key=f"{kp}_pn")
 
-                if st.form_submit_button(f"💾 정보 {action_txt} (Tag)"):
-                    save_data = {
-                        'import_id': selected_imp_id,
-                        'ck_code': target_row.get('ck_code'),
-                        'origin': target_row.get('origin'),
-                        'product_name': target_row.get('product_name'),
-                        'importer': in_importer,
-                        'size': in_size, 'packing': in_packing,
-                        'open_qty': in_qty, 'unit': in_unit, 'open_amount': in_amt,
-                        'invoice_no': in_inv, 'eta': in_eta,
-                        'payment_date': in_pay_dt, 'payment_amount': in_pay_amt, 'exchange_rate': in_ex_rate
-                    }
-                    
-                    tid = existing_data['id'] if existing_data else None
-                    ok, msg = save_triangular_trade(save_data, tid)
-                    if ok:
-                        st.success(msg)
-                        st.session_state['tri_edit_id'] = 'NEW'
-                        time.sleep(1)
-                        st.rerun()
-                    else: st.error(f"오류: {msg}")
+            c1, c2, c3 = st.columns(3)
+            in_importer = c1.text_input("수입자", value=_txt(ed.get('importer')), placeholder="Buyer 입력", key=f"{kp}_importer")
+            in_size = c2.text_input("사이즈", value=_txt(ed.get('size')), key=f"{kp}_size")
+            in_packing = c3.text_input("Packing", value=_txt(ed.get('packing')), key=f"{kp}_packing")
+
+            c1, c2, c3 = st.columns(3)
+            in_qty = c1.number_input("오픈수량", value=_num(ed.get('open_qty')), key=f"{kp}_qty")
+            in_unit = c2.text_input("단위", value=_txt(ed.get('unit')), key=f"{kp}_unit")
+            in_amt = c3.number_input("오픈금액", value=_num(ed.get('open_amount')), key=f"{kp}_amt")
+
+            c1, c2 = st.columns(2)
+            in_inv = c1.text_input("Invoice No.", value=_txt(ed.get('invoice_no')), key=f"{kp}_inv")
+            in_eta = c2.date_input("ETA", value=_to_date(ed.get('eta')) if ed.get('eta') else None, key=f"{kp}_eta")
+
+            # ---- 결제 정보 (여러 건) ----
+            st.markdown("<div class='form-header'>결제 정보 (필요하면 행을 추가하세요)</div>", unsafe_allow_html=True)
+            pay_init = [x for x in parse_json_field(ed.get('payments')) if isinstance(x, dict)]
+            if not pay_init and (_num(ed.get('payment_amount')) or ed.get('payment_date')):   # 예전 단일 결제값 이어받기
+                pay_init = [{'date': str(_to_date(ed.get('payment_date')) or ''), 'amount': _num(ed.get('payment_amount')), 'rate': _num(ed.get('exchange_rate'))}]
+            n_key = f"{kp}_pay_n"
+            if n_key not in st.session_state: st.session_state[n_key] = max(1, len(pay_init))
+            pay_rows = []
+            for i in range(st.session_state[n_key]):
+                p0 = pay_init[i] if i < len(pay_init) else {}
+                pc1, pc2, pc3 = st.columns(3)
+                pd_ = pc1.date_input(f"결제일 #{i+1}", value=_to_date(p0.get('date')) if p0.get('date') else None, key=f"{kp}_pd_{i}")
+                pa_ = pc2.number_input(f"결제금액 #{i+1}", value=_num(p0.get('amount')), key=f"{kp}_pa_{i}")
+                pr_ = pc3.number_input(f"환율 #{i+1}", value=_num(p0.get('rate')), key=f"{kp}_pr_{i}")
+                if pd_ or pa_ > 0 or pr_ > 0:
+                    pay_rows.append({'date': str(pd_) if pd_ else None, 'amount': pa_, 'rate': pr_})
+            bc1, bc2, bc3 = st.columns([1, 1, 2])
+            if bc1.button("➕ 결제 행 추가", key=f"{kp}_pay_add", use_container_width=True):
+                st.session_state[n_key] += 1
+                st.rerun()
+            if st.session_state[n_key] > 1 and bc2.button("➖ 마지막 행 삭제", key=f"{kp}_pay_del", use_container_width=True):
+                st.session_state[n_key] -= 1
+                st.rerun()
+            bc3.caption(f"결제금액 합계: {sum(r['amount'] for r in pay_rows):,.2f}")
+
+            # ---- 비고 ----
+            st.markdown("<div class='form-header'>비고</div>", unsafe_allow_html=True)
+            in_note = st.text_area("비고 / 메모", value=_txt(ed.get('note')), height=100, key=f"{kp}_note", label_visibility="collapsed")
+
+            if st.button(f"💾 정보 {action_txt} (Tag)", type="primary", key=f"{kp}_save"):
+                save_data = {
+                    'import_id': selected_imp_id,
+                    'ck_code': target_row.get('ck_code'),
+                    'origin': target_row.get('origin'),
+                    'product_name': target_row.get('product_name'),
+                    'importer': in_importer,
+                    'size': in_size, 'packing': in_packing,
+                    'open_qty': in_qty, 'unit': in_unit, 'open_amount': in_amt,
+                    'invoice_no': in_inv, 'eta': in_eta,
+                    'payments': pay_rows, 'note': in_note,
+                }
+                tid = existing_data['id'] if existing_data else None
+                ok, msg = save_triangular_trade(save_data, tid)
+                if ok:
+                    st.success(msg)
+                    st.session_state['tri_edit_id'] = 'NEW'
+                    st.session_state['tri_form_ver'] = st.session_state.get('tri_form_ver', 0) + 1
+                    time.sleep(1)
+                    st.rerun()
+                else: st.error(f"오류: {msg}")
 
 # --- TAB 5: 등록 및 관리 (복원됨) ---
 elif selected_tab == MENU_OPTIONS[4]:
