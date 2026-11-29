@@ -968,30 +968,39 @@ def build_progress_rows(df, today):
 PROGRESS_CSS = """
 <style>
 .pb-sum { display:flex; flex-wrap:wrap; gap:8px; margin:4px 0 14px; }
-.pb-chip { padding:8px 14px; border-radius:8px; font-size:16px; background:rgba(135,142,149,.15); border:1px solid rgba(135,142,149,.25); }
-.pb-chip b { font-size:19px; margin-left:3px; }
+.pb-chip { padding:10px 16px; border-radius:8px; font-size:19px; background:rgba(135,142,149,.15); border:1px solid rgba(135,142,149,.25); }
+.pb-chip b { font-size:23px; margin-left:3px; }
 .pb-ship { background:rgba(250,176,5,.16) !important; border-color:rgba(250,176,5,.45) !important; }
 .pb-move { background:rgba(51,154,240,.16) !important; border-color:rgba(51,154,240,.45) !important; }
-.pb-dest { font-weight:700; font-size:19px; margin:20px 0 8px; }
-.pb-wrap { overflow-x:auto; -webkit-overflow-scrolling:touch; margin-bottom:14px; }
-table.pb { width:100%; border-collapse:collapse; font-size:17px; line-height:1.45; }
-table.pb th { text-align:center; padding:11px 12px; font-weight:700; white-space:nowrap; font-size:16px;
-              background:rgba(135,142,149,.18); border:1px solid rgba(135,142,149,.35); }
-table.pb th.pb-h { min-width:110px; }
-table.pb td { padding:10px 12px; border:1px solid rgba(135,142,149,.3); vertical-align:middle; text-align:center; }
-table.pb td.prod { font-weight:700; text-align:left; font-size:18px; background:rgba(135,142,149,.08); }
-table.pb td.sz { white-space:nowrap; background:rgba(135,142,149,.08); }
-table.pb td.pb-q { font-weight:700; font-size:18px; font-variant-numeric:tabular-nums; white-space:nowrap; }
+.pb-dest { font-weight:700; font-size:23px; margin:22px 0 10px; }
+.pb-wrap { --pb-bg:#fff; overflow:auto; max-height:78vh; -webkit-overflow-scrolling:touch; margin-bottom:14px;
+           border-left:1px solid rgba(135,142,149,.35); border-top:1px solid rgba(135,142,149,.35); }
+table.pb { width:100%; border-collapse:separate; border-spacing:0; font-size:20px; line-height:1.5; }
+table.pb th { position:sticky; top:0; z-index:3; background-color:var(--pb-bg);
+              background-image:linear-gradient(rgba(135,142,149,.18),rgba(135,142,149,.18));
+              border-width:0 1px 1px 0 !important; text-align:center; padding:14px 14px; font-weight:700; white-space:nowrap; font-size:19px;
+              border:1px solid rgba(135,142,149,.35); }
+table.pb th.pb-h { min-width:130px; line-height:1.6; }
+table.pb th.pb-h .pb-hd { font-size:21px; }
+table.pb th.pb-h .pb-dd { display:block; width:fit-content; margin:8px auto 2px; font-size:17px; padding:3px 14px; }
+table.pb td { padding:14px 14px; border:1px solid rgba(135,142,149,.3); border-width:0 1px 1px 0; vertical-align:middle; text-align:center; }
+table.pb td.prod { font-weight:700; text-align:left; font-size:22px; }
+table.pb th.c1, table.pb td.prod { position:sticky; left:0; z-index:2; min-width:190px; max-width:190px; white-space:normal; }
+table.pb th.c2, table.pb td.sz { position:sticky; left:190px; z-index:2; min-width:110px; }
+table.pb th.c1, table.pb th.c2 { z-index:4; }
+table.pb td.prod, table.pb td.sz { background-color:var(--pb-bg); background-image:linear-gradient(rgba(135,142,149,.08),rgba(135,142,149,.08)); }
+table.pb td.sz { white-space:nowrap; }
+table.pb td.pb-q { font-weight:700; font-size:22px; font-variant-numeric:tabular-nums; white-space:nowrap; }
 td.pb-ship { background:rgba(250,176,5,.16); } td.pb-move { background:rgba(51,154,240,.16); }
-.pb-dd { display:inline-block; margin-left:6px; padding:1px 8px; border-radius:999px; font-size:13px; font-weight:700; background:rgba(135,142,149,.2); }
+.pb-dd { display:inline-block; margin-left:6px; padding:2px 10px; border-radius:999px; font-size:15px; font-weight:700; background:rgba(135,142,149,.2); }
 .pb-dd.soon { background:rgba(250,176,5,.3); color:#e67700; }
 .pb-dd.urgent { background:rgba(240,62,62,.2); color:#e03131; }
 .pb-card { border:1px solid rgba(135,142,149,.3); border-radius:10px; margin:0 0 10px; padding:12px 14px; }
-.pb-card .t { display:flex; justify-content:space-between; align-items:baseline; flex-wrap:wrap; gap:2px 8px; font-size:17px; margin-bottom:8px; }
+.pb-card .t { display:flex; justify-content:space-between; align-items:baseline; flex-wrap:wrap; gap:2px 8px; font-size:20px; margin-bottom:10px; }
 .pb-chips { display:flex; flex-wrap:wrap; gap:8px; }
-.pb-ch { padding:8px 12px; border-radius:8px; border:1px solid rgba(135,142,149,.25); font-size:15px; min-width:104px; }
+.pb-ch { padding:8px 12px; border-radius:8px; border:1px solid rgba(135,142,149,.25); font-size:18px; min-width:116px; }
 .pb-ch.pb-ship { background:rgba(250,176,5,.16); } .pb-ch.pb-move { background:rgba(51,154,240,.16); }
-.pb-ch .q { font-weight:700; margin-top:3px; font-size:17px; }
+.pb-ch .q { font-weight:700; margin-top:4px; font-size:20px; }
 </style>
 """
 
@@ -1019,9 +1028,9 @@ def progress_table_html(rows, today):
     """입항일을 맨 위 헤더 행에 한 번만 쓰고, 품목별로는 해당 입항일 칸에 수량만 채운다(입항일 겹침 통합)."""
     dates = sorted({r['eta'] for r in rows if not r['tbd'] and r['eta']})
     has_tbd = any(r['tbd'] for r in rows)
-    head = "".join(f"<th class='pb-h'>{d.strftime('%y/%m/%d')}{_pb_dday({'tbd': False, 'eta': d}, today)}</th>" for d in dates)
+    head = "".join(f"<th class='pb-h'><div class='pb-hd'>{d.strftime('%y/%m/%d')}</div>{_pb_dday({'tbd': False, 'eta': d}, today)}</th>" for d in dates)
     if has_tbd: head += "<th class='pb-h'>ETA 미정</th>"
-    out = f"<div class='pb-wrap'><table class='pb'><thead><tr><th>품명</th><th>사이즈</th>{head}</tr></thead><tbody>"
+    out = f"<div class='pb-wrap'><table class='pb'><thead><tr><th class='c1'>품명</th><th class='c2'>사이즈</th>{head}</tr></thead><tbody>"
     for (name, size), grp in _pb_groups(rows):
         cells = ""
         for key in dates + ([None] if has_tbd else []):
@@ -1051,7 +1060,9 @@ def render_progress_board(rows, today, mobile):
     n_move = len(rows) - n_ship
     units = {str(r['unit']).strip() for r in rows if pd.notna(r['unit']) and str(r['unit']).strip()}
     total = f"<span class='pb-chip'>총 수량 <b>{sum(r['qty'] for r in rows):,.0f}</b>{' ' + _html.escape(next(iter(units))) if len(units) == 1 else ''}</span>"
-    st.markdown(PROGRESS_CSS + f"<div class='pb-sum'><span class='pb-chip'>전체 <b>{len(rows)}</b>건</span>"
+    try: dark = st.context.theme.type == 'dark'
+    except Exception: dark = False
+    st.markdown(PROGRESS_CSS + ("<style>.pb-wrap{--pb-bg:#0e1117}</style>" if dark else "") + f"<div class='pb-sum'><span class='pb-chip'>전체 <b>{len(rows)}</b>건</span>"
                 f"<span class='pb-chip pb-ship'>선적예정 <b>{n_ship}</b></span><span class='pb-chip pb-move'>운송중 <b>{n_move}</b></span>{total}</div>",
                 unsafe_allow_html=True)
     dests = {str(r['dest']).strip() for r in rows if pd.notna(r['dest']) and str(r['dest']).strip()}
