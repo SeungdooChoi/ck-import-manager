@@ -1543,10 +1543,13 @@ def bank_limit_summary(limits, usage, fees):
            .agg(총한도=('limit_amt', 'sum'), 구분명=('label', lambda s: ' / '.join(dict.fromkeys(map(str, s)))), 비고=('note', lambda s: ' '.join(x for x in s if x))).reset_index()
            if not limits.empty else pd.DataFrame(columns=['company', 'bank_key', 'kind', '총한도', '구분명', '비고']))
     sm = lim.merge(usage, on=['company', 'bank_key', 'kind'], how='outer')
-    sm['총한도'] = sm['총한도'].fillna(0.0); sm['used'] = sm['used'].fillna(0.0); sm['n'] = sm['n'].fillna(0).astype(int)
+    sm['총한도'] = pd.to_numeric(sm['총한도'], errors='coerce').fillna(0.0).astype(float)
+    sm['used'] = pd.to_numeric(sm['used'], errors='coerce').fillna(0.0).astype(float)
+    sm['n'] = pd.to_numeric(sm['n'], errors='coerce').fillna(0).astype(int)
     sm['구분명'] = sm['구분명'].fillna(sm['bank_key']); sm['비고'] = sm['비고'].fillna('')
     sm['남은한도'] = sm['총한도'] - sm['used']
-    sm['사용률'] = np.where(sm['총한도'] > 0, (sm['used'] / sm['총한도'] * 100).clip(upper=100), np.where(sm['used'] > 0, 100.0, 0.0))
+    den = sm['총한도'].where(sm['총한도'] > 0)            # 0으로 나누지 않도록 한도가 없는 행은 NaN으로 둔다
+    sm['사용률'] = np.where(sm['총한도'] > 0, (sm['used'] / den * 100).clip(upper=100).fillna(0.0), np.where(sm['used'] > 0, 100.0, 0.0)).astype(float)
     # 수수료율: 같은 업체 행이 없으면 CK 행으로 대체
     f = fees.copy()
     fk = {(r.company, r.bank_key): r for r in f.itertuples()}
