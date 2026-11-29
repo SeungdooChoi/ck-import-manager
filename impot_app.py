@@ -1111,12 +1111,13 @@ def render_ledger_cards(df, page_key, on_select, page_size=20):
 
 def filter_by_keywords(df, kw, cols):
     """Invoice/관리번호 등 키워드 검색. 쉼표로 여러 개를 넣으면 하나라도 포함된 건을 보여준다(공백/대소문자 무시)."""
-    terms = [re.sub(r'\s+', '', t).lower() for t in str(kw or '').split(',') if t.strip()]
+    # 공백/하이픈/슬래시/점 등 구분 기호는 무시하고 비교 (예: '2410001'로 'INV-24/10-001' 검색 가능)
+    terms = [t for t in (re.sub(r'[\W_]+', '', t).lower() for t in str(kw or '').split(',')) if t]
     cols = [c for c in cols if c in df.columns]
     if not terms or not cols or df.empty: return df
     mask = pd.Series(False, index=df.index)
     for c in cols:
-        norm = df[c].fillna('').astype(str).str.replace(r'\s+', '', regex=True).str.lower()
+        norm = df[c].fillna('').astype(str).str.replace(r'[\W_]+', '', regex=True).str.lower()
         for t in terms:
             mask |= norm.str.contains(t, regex=False)
     return df[mask]
@@ -1538,7 +1539,7 @@ elif selected_tab == MENU_OPTIONS[1]:
     if not df_ledger.empty:
         kc1, kc2 = st.columns(2)
         inv_kw = kc1.text_input("🔍 Invoice 검색", key="ledger_inv_kw",
-                                placeholder="Invoice No. (일부만 입력 · 여러 개는 쉼표로 구분)")
+                                placeholder="Invoice No. (일부만 입력 · -, / 등 기호 무시 · 여러 개는 쉼표로 구분)")
         ck_kw = kc2.text_input("🔍 관리번호 검색", key="ledger_ck_kw",
                                placeholder="CK·글로벌·두진 번호 (일부만 입력 · 여러 개는 쉼표로 구분)")
         with st.expander("🔍 조회 필터 (업체 / 품목 / 도착일)", expanded=not IS_MOBILE):
