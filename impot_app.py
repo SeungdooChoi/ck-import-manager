@@ -11,12 +11,14 @@ import json
 import uuid
 import html as _html
 import itertools
+import calendar
+from datetime import date as _date
 import streamlit.components.v1 as components
 
 # ==========================================
 # 0. 기본 설정 및 스타일
 # ==========================================
-st.set_page_config(page_title="수입진행관리 (CK Global)", layout="wide", page_icon="🚢")
+st.set_page_config(page_title="해마팀 업무관리", layout="wide", page_icon="🚢")
 KST = pytz.timezone('Asia/Seoul')
 
 def get_kst_today():
@@ -111,6 +113,12 @@ def is_mobile_device():
 
 IS_MOBILE = is_mobile_device()
 
+# ==========================================
+# 은행별 신용장 한도 · 수수료: 값은 소스에 두지 않고, 앱의 '한도 · 수수료 설정'에서 입력해 DB(bank_limits / bank_fees)에 저장한다.
+# ==========================================
+LIMIT_COLS = ['company', 'bank_key', 'label', 'kind', 'limit_amt', 'note']
+FEE_COLS = ['company', 'bank_key', 'label', 'open_fee', 'discount_txt', 'discount_eff', 'accept_fee', 'interest', 'refund_note']
+
 # DB 연결 및 스키마 업데이트
 try:
     conn = st.connection("supabase", type="sql")
@@ -198,6 +206,32 @@ try:
             # 삼각무역: 결제 정보 여러 건(결제일/결제금액/환율)과 비고
             s.execute(text("ALTER TABLE triangular_trades ADD COLUMN IF NOT EXISTS payments JSONB;"))
             s.execute(text("ALTER TABLE triangular_trades ADD COLUMN IF NOT EXISTS note TEXT;"))
+
+            # 해태 정산 장부 ('해태와 미정산분' > '미정산분' 시트 전체 구역, 업로드 시 전체 교체)
+            s.execute(text("""
+                CREATE TABLE IF NOT EXISTS haitai_settlement (
+                    id SERIAL PRIMARY KEY, sec_idx INTEGER, seq INTEGER, ck_code TEXT, ht_code TEXT, product_name TEXT, origin TEXT, qty TEXT,
+                    etd TEXT, eta TEXT, amount NUMERIC, received NUMERIC, receivable NUMERIC, unsent NUMERIC, balance NUMERIC,
+                    remit_date TEXT, trade_type TEXT, bank TEXT, note TEXT, extra TEXT, cont BOOLEAN DEFAULT FALSE, grp_code TEXT, grp_ht TEXT
+                );
+            """))
+            s.execute(text("ALTER TABLE haitai_settlement ADD COLUMN IF NOT EXISTS sec_idx INTEGER;"))
+            s.execute(text("ALTER TABLE haitai_settlement ADD COLUMN IF NOT EXISTS extra TEXT;"))
+            s.execute(text("ALTER TABLE haitai_settlement ADD COLUMN IF NOT EXISTS grp_ht TEXT;"))
+            s.execute(text("CREATE TABLE IF NOT EXISTS haitai_sections (idx INTEGER PRIMARY KEY, title TEXT, asof TEXT, headers JSONB);"))
+
+            # 은행별 신용장 한도 / 수수료율 (앱 화면에서 입력)
+            s.execute(text("""
+                CREATE TABLE IF NOT EXISTS bank_limits (
+                    id SERIAL PRIMARY KEY, company TEXT, bank_key TEXT, label TEXT, kind TEXT, limit_amt NUMERIC, note TEXT
+                );
+            """))
+            s.execute(text("""
+                CREATE TABLE IF NOT EXISTS bank_fees (
+                    id SERIAL PRIMARY KEY, company TEXT, bank_key TEXT, label TEXT, open_fee TEXT, discount_txt TEXT, discount_eff TEXT,
+                    accept_fee TEXT, interest TEXT, refund_note TEXT
+                );
+            """))
 
             # 4. 로그인/접근권한 (재고장 앱과 users 테이블을 공유) — 재고장의 session_token과
             # 충돌하지 않도록 이 앱 전용 세션 컬럼(import_session_token 등)을 별도로 둔다.
@@ -695,6 +729,7 @@ def save_schedule(data, sid=None, table_name='import_schedules'):
                 target_id = res.fetchone()[0]
             s.commit()
 
+        st.session_state['_last_saved_id'] = target_id
         get_schedule_data.clear()
 
         skip_sync = False
@@ -938,7 +973,8 @@ def auto_transport_series(df, today):
     arr, eta, etd = col('arrival_date'), col('expected_date'), col('etd')
     tbd = df['eta_tbd'].fillna(False).astype(bool) if 'eta_tbd' in df.columns else pd.Series(False, index=df.index)
     stt = df['status']
-    conds = [stt == 'CANCELED', (stt == 'ARRIVED') | arr.notna(), (~tbd) & eta.notna() & (eta < t), etd.notna() & (etd <= t)]
+    in_qty = (pd.to_numeric(df['actual_in_qty'], errors='coerce').fillna(0) > 0) if 'actual_in_qty' in df.columns else pd.Series(False, index=df.index)
+    conds = [stt == 'CANCELED', (stt == 'ARRIVED') | arr.notna() | in_qty, (~tbd) & eta.notna() & (eta < t), etd.notna() & (etd <= t)]
     out = pd.Series(np.select(conds, ['취소', '도착', '__late__', '운송중'], default='선적예정'), index=df.index)
     days = (t - eta).dt.days.fillna(0).astype(int)
     return out.mask(out == '__late__', 'ETA ' + days.astype(str) + '일 경과')
@@ -949,7 +985,8 @@ def progress_candidate_mask(df, today):
     no_arrival = pd.to_datetime(df['arrival_date'], errors='coerce').isna() if 'arrival_date' in df.columns else pd.Series(True, index=df.index)
     eta = pd.to_datetime(df['expected_date'], errors='coerce')
     tbd = df['eta_tbd'].fillna(False).astype(bool) if 'eta_tbd' in df.columns else pd.Series(False, index=df.index)
-    return (df['status'] == 'PENDING') & no_arrival & (tbd | eta.notna())
+    in_qty = (pd.to_numeric(df['actual_in_qty'], errors='coerce').fillna(0) > 0) if 'actual_in_qty' in df.columns else pd.Series(False, index=df.index)
+    return (df['status'] == 'PENDING') & no_arrival & ~in_qty & (tbd | eta.notna())
 
 def _esc(v, default='-'):
     return _html.escape(str(v)) if pd.notna(v) and str(v).strip() else default
@@ -984,6 +1021,8 @@ def progress_kind(r, today):
     대상: 아직 도착 처리되지 않은 건(PENDING, 입고일 없음). ETA가 지났는데 입고가 입력되지 않은 건은 '입고대기'(경과일 표시).
     그 외에는 ETD(출항)가 오늘 이전이면 운송중, ETD가 앞으로이거나 없으면 선적예정. ETA 미정 건도 포함."""
     if r.get('status') != 'PENDING' or _to_date(r.get('arrival_date')): return None
+    in_q = pd.to_numeric(r.get('actual_in_qty'), errors='coerce')
+    if pd.notna(in_q) and in_q > 0: return None        # 실 입고 수량이 입력된 건은 입고 완료
     tbd = r.get('eta_tbd')
     tbd = bool(tbd) if pd.notna(tbd) else False
     eta = _to_date(r.get('expected_date'))
@@ -1207,6 +1246,799 @@ def render_search_filters(df, key_prefix):
         if date_from: out = out[dcol.notna() & (dcol >= date_from)]
         if date_to: out = out[dcol.notna() & (dcol <= date_to)]
     return out
+
+# ==========================================
+# 결제현황 달력 (신용장 / Usance) — 엑셀 '결제달력' 양식
+# ==========================================
+def build_pay_calendar_df(df):
+    """수입장부(import_schedules)에서 결제 예정(만기) 내역을 뽑는다. 결제일 = 연장만기일(있으면) 없으면 만기일."""
+    cols = ['due', '업체', '관리번호', '은행', '품목', '결제금액', '선결제금액', '결제잔액', '인수할인료', '계', '완료']
+    if df is None or df.empty: return pd.DataFrame(columns=cols)
+    d = df.copy()
+    col = lambda c: d[c] if c in d.columns else pd.Series(None, index=d.index)
+    num = lambda c: pd.to_numeric(col(c), errors='coerce').fillna(0.0)
+    due = pd.to_datetime(col('ext_maturity_date'), errors='coerce').fillna(pd.to_datetime(col('maturity_date'), errors='coerce'))
+    d = d[(due.notna()) & (col('status') != 'CANCELED')].copy()
+    if d.empty: return pd.DataFrame(columns=cols)
+    due = due.loc[d.index]
+    strc = lambda c: col(c).loc[d.index].fillna('').astype(str).str.strip()
+    g, dj, ck = strc('global_code'), strc('doojin_code'), strc('ck_code')
+    company = np.where(g != '', '글로벌', np.where(dj != '', '두진', 'CK'))
+    code = np.where(g != '', g, np.where(dj != '', dj, ck))
+    amt_doc, amt_open = num('doc_amount').loc[d.index], num('open_amount').loc[d.index]
+    amt_alt = num('quantity').loc[d.index] * num('unit_price').loc[d.index]
+    amt = pd.Series(np.where(amt_doc > 0, amt_doc, np.where(amt_open > 0, amt_open, amt_alt)), index=d.index)
+    paid_dt = pd.to_datetime(col('payment_date'), errors='coerce').loc[d.index]
+    paid_amt = num('payment_amount').loc[d.index]
+    pre = pd.Series(np.where(paid_dt.notna() & (paid_dt < due), np.minimum(paid_amt, amt), 0.0), index=d.index)   # 만기 전에 미리 낸 금액
+    rest = (amt - pre).clip(lower=0)
+    fee = num('discount_fee').loc[d.index]
+    bank = strc('bank').replace('', '(미지정)')
+    out = pd.DataFrame({
+        'due': due.dt.normalize(), '업체': company, '관리번호': code, '은행': bank, '품목': col('product_name').loc[d.index].fillna('').astype(str),
+        '결제금액': amt, '선결제금액': pre, '결제잔액': rest, '인수할인료': fee, '계': rest + fee, '완료': paid_dt.notna(),
+    }, index=d.index)
+    return out.sort_values(['due', '업체', '관리번호']).reset_index(drop=True)
+
+def _fmt_amt(v):
+    try:
+        if v is None or pd.isna(v) or abs(float(v)) < 0.005: return ''
+        v = float(v)
+        return f"{v:,.0f}" if abs(v - round(v)) < 0.005 else f"{v:,.2f}"
+    except (TypeError, ValueError):
+        return ''
+
+PAYCAL_CSS = """
+<style>
+.pc-wrap { overflow:auto; max-height:80vh; margin-bottom:18px; border:1px solid rgba(135,142,149,.4); }
+table.pc { border-collapse:collapse; width:100%; font-size:15px; line-height:1.4; }
+table.pc th, table.pc td { border:1px solid rgba(135,142,149,.3); padding:6px 9px; vertical-align:middle; }
+table.pc th { background:rgba(135,142,149,.2); text-align:center; white-space:nowrap; }
+table.pc th.pc-title { text-align:left; font-size:18px; padding:10px 12px; }
+table.pc td.c { text-align:center; white-space:nowrap; }
+table.pc td.n { text-align:right; white-space:nowrap; font-variant-numeric:tabular-nums; }
+table.pc td.d { text-align:center; font-weight:700; white-space:nowrap; }
+table.pc td.s { text-align:right; font-weight:700; font-variant-numeric:tabular-nums; background:rgba(135,142,149,.08); white-space:nowrap; }
+table.pc tr.we td.d { color:#e03131; }
+table.pc tr.td td { background:rgba(255,212,59,.22); }
+table.pc tr.dn td.n, table.pc tr.dn td.c, table.pc tr.dn td.t { color:rgba(135,142,149,.9); text-decoration:line-through; }
+table.pc tr.tot td { font-weight:700; background:rgba(135,142,149,.2); text-align:right; }
+.pc-co-CK { color:#1971c2; font-weight:700; } .pc-co-글로벌 { color:#2f9e44; font-weight:700; } .pc-co-두진 { color:#e8590c; font-weight:700; }
+</style>
+"""
+
+def pay_calendar_html(cal, year, month, only_entry_days=False, title_extra=''):
+    """엑셀 '결제달력' 양식: 일자/요일 | 업체 | 관리번호 | 은행 | 품목 | 결제금액 | 선결제금액 | 결제잔액 | 인수할인료 | 계 | 일계 | 주계 + 월 합계(계)"""
+    wk = '월화수목금토일'
+    m = cal[(cal['due'].dt.year == year) & (cal['due'].dt.month == month)] if not cal.empty else cal
+    by_date = {k: v for k, v in m.groupby(m['due'].dt.date)} if not m.empty else {}
+    ent = set(by_date)
+    last = calendar.monthrange(year, month)[1]
+    all_d = [_date(year, month, i) for i in range(1, last + 1)]
+    dates = sorted(ent) if only_entry_days else [d for d in all_d if d.weekday() < 5 or d in ent]
+    wkey = lambda d: d - timedelta(days=d.weekday())
+    week_rows, week_tot = {}, {}
+    for d in dates:
+        e = by_date.get(d)
+        week_rows[wkey(d)] = week_rows.get(wkey(d), 0) + (len(e) if e is not None else 1)
+        week_tot[wkey(d)] = week_tot.get(wkey(d), 0.0) + (float(e['계'].sum()) if e is not None else 0.0)
+    today = get_kst_today()
+    h = [f"<div class='pc-wrap'><table class='pc'><thead><tr><th class='pc-title' colspan='13'>※ {year}년 {month:02d}월{title_extra}</th></tr>"
+         "<tr><th>일자</th><th>요일</th><th>업체</th><th>관리번호</th><th>은행</th><th>품목</th><th>결제금액</th><th>선결제금액</th>"
+         "<th>결제잔액</th><th>인수할인료</th><th>계</th><th>일계</th><th>주계</th></tr></thead><tbody>"]
+    seen_week = set()
+    for d in dates:
+        e = by_date.get(d)
+        recs = e.to_dict('records') if e is not None else [None]
+        n, dtot = len(recs), (float(e['계'].sum()) if e is not None else 0.0)
+        for i, r in enumerate(recs):
+            cls = ('we ' if d.weekday() >= 5 else '') + ('td ' if d == today else '') + ('dn' if (r and r['완료']) else '')
+            row = f"<tr class='{cls.strip()}'>"
+            if i == 0:
+                row += f"<td class='d' rowspan='{n}'>{d.day}</td><td class='d' rowspan='{n}'>{wk[d.weekday()]}</td>"
+            if r:
+                row += (f"<td class='c'><span class='pc-co-{_html.escape(r['업체'])}'>{_html.escape(r['업체'])}</span></td><td class='c'>{_esc(r['관리번호'], '')}</td>"
+                        f"<td class='c'>{_esc(r['은행'], '')}</td><td class='t'>{_esc(r['품목'], '')}</td><td class='n'>{_fmt_amt(r['결제금액'])}</td>"
+                        f"<td class='n'>{_fmt_amt(r['선결제금액'])}</td><td class='n'>{_fmt_amt(r['결제잔액'])}</td><td class='n'>{_fmt_amt(r['인수할인료'])}</td>"
+                        f"<td class='n'>{_fmt_amt(r['계'])}</td>")
+            else:
+                row += "<td></td>" * 9
+            if i == 0:
+                row += f"<td class='s' rowspan='{n}'>{_fmt_amt(dtot)}</td>"
+                if wkey(d) not in seen_week:
+                    seen_week.add(wkey(d))
+                    row += f"<td class='s' rowspan='{week_rows[wkey(d)]}'>{_fmt_amt(week_tot[wkey(d)])}</td>"
+            h.append(row + "</tr>")
+    t = lambda c: float(m[c].sum()) if not m.empty else 0.0
+    h.append(f"<tr class='tot'><td colspan='6' style='text-align:center'>계</td><td>{_fmt_amt(t('결제금액'))}</td><td>{_fmt_amt(t('선결제금액'))}</td>"
+             f"<td>{_fmt_amt(t('결제잔액'))}</td><td>{_fmt_amt(t('인수할인료'))}</td><td>{_fmt_amt(t('계'))}</td><td></td><td>{_fmt_amt(t('계'))}</td></tr>")
+    return "".join(h) + "</tbody></table></div>"
+
+def canon_bank(v):
+    """장부에 적힌 은행명을 설정표의 은행키로 통일 (예: '농협은행(송내동지점)', '농협송내' -> '농협송내')"""
+    t = re.sub(r'\s+', '', str(v or ''))
+    if not t or t.lower() == 'nan': return ''
+    if '농협' in t or 'NH' in t.upper():
+        return '농협테크노' if '테크노' in t else '농협송내'
+    for k in ('기업', '국민', '신한', '우리', '하나', '수협', '부산'):
+        if k in t: return k
+    return t
+
+@st.cache_data(ttl=300)
+def get_bank_limits():
+    try:
+        with conn.session as s:
+            rows = s.execute(text("SELECT company, bank_key, label, kind, limit_amt, note FROM bank_limits ORDER BY id")).fetchall()
+        df = pd.DataFrame([tuple(r) for r in rows], columns=LIMIT_COLS)
+    except Exception:
+        df = pd.DataFrame(columns=LIMIT_COLS)
+    df['limit_amt'] = pd.to_numeric(df['limit_amt'], errors='coerce').fillna(0.0)
+    return df
+
+@st.cache_data(ttl=300)
+def get_bank_fees():
+    try:
+        with conn.session as s:
+            rows = s.execute(text(f"SELECT {', '.join(FEE_COLS)} FROM bank_fees ORDER BY id")).fetchall()
+        return pd.DataFrame([tuple(r) for r in rows], columns=FEE_COLS)
+    except Exception:
+        return pd.DataFrame(columns=FEE_COLS)
+
+def save_bank_table(table, df, cols):
+    try:
+        with conn.session as s:
+            s.execute(text(f"DELETE FROM {table}"))
+            for rec in df[cols].to_dict('records'):
+                rec = {k: (None if pd.isna(v) else v) for k, v in rec.items()}
+                if not str(rec.get('bank_key') or '').strip(): continue
+                s.execute(text(f"INSERT INTO {table} ({', '.join(cols)}) VALUES ({', '.join(':' + c for c in cols)})"), rec)
+            s.commit()
+        get_bank_limits.clear(); get_bank_fees.clear()
+        return True, None
+    except Exception as e:
+        rollback_session()
+        return False, str(e)
+
+def lc_usage_df(imp_df):
+    """수입장부에서 '아직 결제되지 않은 L/C'가 은행 한도를 얼마나 쓰고 있는지 집계 (업체 × 은행 × Usance/At Sight)."""
+    empty = pd.DataFrame(columns=['company', 'bank_key', 'kind', 'used', 'n'])
+    if imp_df is None or imp_df.empty: return empty
+    d = imp_df.copy()
+    col = lambda c: d[c] if c in d.columns else pd.Series(None, index=d.index)
+    paid = pd.to_datetime(col('payment_date'), errors='coerce')
+    d = d[(col('status') != 'CANCELED') & paid.isna()].copy()
+    if d.empty: return empty
+    txt = lambda c: col(c).loc[d.index].fillna('').astype(str).str.strip()
+    bad = {'', '0', '0.0', 'nan', 'None', 'NaN'}
+    usance, at_sight = txt('usance'), txt('at_sight')
+    kind = np.where(~usance.isin(bad), 'USANCE', np.where(~at_sight.isin(bad), 'AT SIGHT', ''))
+    num = lambda c: pd.to_numeric(col(c), errors='coerce').fillna(0.0).loc[d.index]
+    amt = np.where(num('doc_amount') > 0, num('doc_amount'), np.where(num('open_amount') > 0, num('open_amount'), num('quantity') * num('unit_price')))
+    g, dj = txt('global_code'), txt('doojin_code')
+    company = np.where(g != '', '글로벌', np.where(dj != '', '두진', 'CK'))
+    out = pd.DataFrame({'company': company, 'bank_key': txt('bank').map(canon_bank), 'kind': kind, 'used': amt})
+    out = out[(out['kind'] != '') & (out['bank_key'] != '')]
+    return out.groupby(['company', 'bank_key', 'kind']).agg(used=('used', 'sum'), n=('used', 'size')).reset_index()
+
+def bank_limit_summary(limits, usage, fees):
+    """한도표 + 사용액(수입장부 자동집계) + 수수료율을 한 표로. 남은한도 = 총한도 - 사용중."""
+    lim = (limits.groupby(['company', 'bank_key', 'kind'])
+           .agg(총한도=('limit_amt', 'sum'), 구분명=('label', lambda s: ' / '.join(dict.fromkeys(map(str, s)))), 비고=('note', lambda s: ' '.join(x for x in s if x))).reset_index()
+           if not limits.empty else pd.DataFrame(columns=['company', 'bank_key', 'kind', '총한도', '구분명', '비고']))
+    sm = lim.merge(usage, on=['company', 'bank_key', 'kind'], how='outer')
+    sm['총한도'] = sm['총한도'].fillna(0.0); sm['used'] = sm['used'].fillna(0.0); sm['n'] = sm['n'].fillna(0).astype(int)
+    sm['구분명'] = sm['구분명'].fillna(sm['bank_key']); sm['비고'] = sm['비고'].fillna('')
+    sm['남은한도'] = sm['총한도'] - sm['used']
+    sm['사용률'] = np.where(sm['총한도'] > 0, (sm['used'] / sm['총한도'] * 100).clip(upper=100), np.where(sm['used'] > 0, 100.0, 0.0))
+    # 수수료율: 같은 업체 행이 없으면 CK 행으로 대체
+    f = fees.copy()
+    fk = {(r.company, r.bank_key): r for r in f.itertuples()}
+    def pick(company, key, attr):
+        r = fk.get((company, key)) or fk.get(('CK', key))
+        return getattr(r, attr, '') if r else ''
+    for out_col, attr in (('개설수수료(%)', 'open_fee'), ('인수할인료(%)', 'discount_txt'), ('인수수수료(%)', 'accept_fee'), ('유산스이자', 'interest'), ('선결제 환출', 'refund_note')):
+        sm[out_col] = [pick(c, k, attr) for c, k in zip(sm['company'], sm['bank_key'])]
+    order = {'CK': 0, '글로벌': 1, '두진': 2}
+    sm['_o'] = sm['company'].map(order).fillna(9)
+    sm['_k'] = sm['kind'].map({'USANCE': 0, 'AT SIGHT': 1}).fillna(2)
+    return sm.sort_values(['_o', '_k', '총한도'], ascending=[True, True, False]).drop(columns=['_o', '_k']).reset_index(drop=True)
+
+# ==========================================
+# 해태 정산 — 엑셀 '해태와 미정산분' > '미정산분' 시트의 모든 구역을 읽어 수입장부(앱)와 크로스체크
+# ==========================================
+def _norm_code(x):
+    return re.sub(r'\s+', '', str(x or '')).upper()
+
+def _read_sheet_rows(file_bytes, filename, prefer='미정산분'):
+    if str(filename).lower().endswith('.xls'):
+        import xlrd
+        wb = xlrd.open_workbook(file_contents=file_bytes)
+        sh = wb.sheet_by_name(prefer) if prefer in wb.sheet_names() else wb.sheet_by_index(0)
+        return [[sh.cell_value(r, c) for c in range(sh.ncols)] for r in range(sh.nrows)]
+    import openpyxl
+    wb = openpyxl.load_workbook(io.BytesIO(file_bytes), data_only=True, read_only=True)
+    ws = wb[prefer] if prefer in wb.sheetnames else wb.worksheets[0]
+    return [list(r) for r in ws.iter_rows(values_only=True)]
+
+def parse_haitai_ledger(file_bytes, filename):
+    """'미정산분' 시트의 구역(★/◎ 제목 줄)을 모두 읽는다. 반환: (rows, sections)"""
+    rows = _read_sheet_rows(file_bytes, filename)
+    sv = lambda v: '' if v is None else str(v).strip()
+
+    def fnum(v):
+        if isinstance(v, bool) or v is None or v == '': return None
+        if isinstance(v, (int, float)): return float(v)
+        try: return float(str(v).replace(',', '').strip())
+        except ValueError: return None
+
+    def dtxt(v):
+        if isinstance(v, datetime): return v.strftime('%Y-%m-%d')
+        if isinstance(v, float) and v > 20000: return (datetime(1899, 12, 30) + timedelta(days=v)).strftime('%Y-%m-%d')
+        return sv(v)
+
+    sections, out, cur, prev_code, prev_type, prev_ht = [], [], None, '', '', ''
+    for r in rows:
+        r = list(r) + [''] * (17 - len(r))
+        t = sv(r[0])
+        if t[:1] in ('★', '◎'):
+            cur = dict(idx=len(sections), title=t, asof=' '.join(sv(x) for x in r[1:] if sv(x)), headers=None)
+            sections.append(cur); prev_code = prev_type = prev_ht = ''
+            continue
+        if cur is None: continue
+        if t.replace(' ', '') == '관리번호':
+            if cur['headers'] is None: cur['headers'] = [re.sub(r'\s+', ' ', sv(x)) for x in r[:17]]
+            continue
+        if t.startswith('[') and '기준' in t:
+            cur['asof'] = t
+            continue
+        if cur['headers'] is None or t in ('계', '합계'): continue
+        code, ht, prod = t, sv(r[1]), sv(r[2])
+        money = [fnum(r[k]) for k in (7, 8, 9, 10, 11)]
+        if not code and not ht and not prod and all(x is None for x in money): continue
+        cont = (not code and not ht and not prod)          # 같은 건의 분할 수금(송금) 줄
+        ttype = sv(r[13]) or (prev_type if cont else '')
+        grp = code if code else (prev_code if cont else '')
+        grp_ht = ht if ht else (prev_ht if cont else '')
+        if code: prev_code, prev_type = code, ttype
+        if code or ht: prev_ht = ht
+        qv = r[4]
+        out.append(dict(
+            sec_idx=cur['idx'], seq=len(out), ck_code=code, ht_code=ht, product_name=prod, origin=sv(r[3]),
+            qty=(f"{qv:,.0f}" if qv == int(qv) else f"{qv:,.2f}") if isinstance(qv, float) else sv(qv),
+            etd=dtxt(r[5]), eta=dtxt(r[6]), amount=money[0], received=money[1], receivable=money[2], unsent=money[3], balance=money[4],
+            remit_date=dtxt(r[12]), trade_type=ttype, bank=sv(r[14]), note=sv(r[15]), extra=sv(r[16]), cont=cont, grp_code=grp, grp_ht=grp_ht))
+    sections = [s_ for s_ in sections if s_['headers'] is not None and any(o['sec_idx'] == s_['idx'] for o in out)]
+    if not out:
+        raise ValueError("'미정산분' 시트에서 정산 내역을 찾을 수 없습니다. 파일 양식을 확인해주세요.")
+    return out, sections
+
+def replace_haitai(rows, sections):
+    try:
+        with conn.session as s:
+            s.execute(text("DELETE FROM haitai_settlement"))
+            s.execute(text("DELETE FROM haitai_sections"))
+            for sec in sections:
+                s.execute(text("INSERT INTO haitai_sections (idx, title, asof, headers) VALUES (:idx, :title, :asof, CAST(:headers AS JSONB))"),
+                          dict(idx=sec['idx'], title=sec['title'], asof=sec['asof'], headers=json.dumps(sec['headers'], ensure_ascii=False)))
+            for r in rows:
+                s.execute(text("""INSERT INTO haitai_settlement
+                    (sec_idx, seq, ck_code, ht_code, product_name, origin, qty, etd, eta, amount, received, receivable, unsent, balance,
+                     remit_date, trade_type, bank, note, extra, cont, grp_code, grp_ht)
+                    VALUES (:sec_idx, :seq, :ck_code, :ht_code, :product_name, :origin, :qty, :etd, :eta, :amount, :received, :receivable, :unsent,
+                            :balance, :remit_date, :trade_type, :bank, :note, :extra, :cont, :grp_code, :grp_ht)"""), r)
+            s.commit()
+        get_haitai_df.clear(); get_haitai_sections.clear()
+        return True, None
+    except Exception as e:
+        rollback_session()
+        return False, str(e)
+
+HT_COLS = ['sec_idx', 'seq', 'ck_code', 'ht_code', 'product_name', 'origin', 'qty', 'etd', 'eta', 'amount', 'received', 'receivable', 'unsent', 'balance',
+           'remit_date', 'trade_type', 'bank', 'note', 'extra', 'cont', 'grp_code', 'grp_ht']
+
+@st.cache_data(ttl=300)
+def get_haitai_df():
+    try:
+        with conn.session as s:
+            rows = s.execute(text(f"SELECT {', '.join(HT_COLS)} FROM haitai_settlement ORDER BY seq")).fetchall()
+        df = pd.DataFrame([tuple(r) for r in rows], columns=HT_COLS)
+    except Exception:
+        df = pd.DataFrame(columns=HT_COLS)
+    for c in ('amount', 'received', 'receivable', 'unsent', 'balance'):
+        df[c] = pd.to_numeric(df[c], errors='coerce')
+    df['grp_type'] = df['trade_type'].fillna('').astype(str).str.strip()
+    return df
+
+@st.cache_data(ttl=300)
+def get_haitai_sections():
+    try:
+        with conn.session as s:
+            rows = s.execute(text("SELECT idx, title, asof, headers FROM haitai_sections ORDER BY idx")).fetchall()
+        return pd.DataFrame([tuple(r) for r in rows], columns=['idx', 'title', 'asof', 'headers'])
+    except Exception:
+        return pd.DataFrame(columns=['idx', 'title', 'asof', 'headers'])
+
+def haitai_app_maps(imp_df, exp_df, tri_df):
+    """수입장부(수입/수출/삼각)를 관리번호별 · Invoice(해태번호)별로 집계: maps[구분][관리번호], maps['inv'][구분][Invoice]"""
+    maps = {'수입': {}, '수출': {}, '삼각': {}, 'inv': {'수입': {}, '수출': {}, '삼각': {}}}
+
+    def add(target, key, amt, paid, buyer):
+        key = _norm_code(key)
+        if not key: return
+        m = target.setdefault(key, dict(a_amt=0.0, a_paid=0.0, buyers=set()))
+        m['a_amt'] += float(amt or 0); m['a_paid'] += float(paid or 0)
+        if buyer and str(buyer).strip() and str(buyer).lower() != 'nan': m['buyers'].add(str(buyer).strip())
+
+    def numcol(d, c):
+        return pd.to_numeric(d[c], errors='coerce').fillna(0.0) if c in d.columns else pd.Series(0.0, index=d.index)
+
+    for kind, df in (('수입', imp_df), ('수출', exp_df)):
+        if df is None or df.empty: continue
+        d = df[df['status'] != 'CANCELED']
+        if d.empty: continue
+        base = np.where(numcol(d, 'doc_amount') > 0, numcol(d, 'doc_amount'), np.where(numcol(d, 'open_amount') > 0, numcol(d, 'open_amount'), numcol(d, 'quantity') * numcol(d, 'unit_price'))) \
+            if kind == '수입' else np.where(numcol(d, 'open_amount') > 0, numcol(d, 'open_amount'), numcol(d, 'quantity') * numcol(d, 'unit_price'))
+        amt = pd.Series(base, index=d.index)
+        if kind == '수출': amt = amt + numcol(d, 'freight') + numcol(d, 'insurance')     # 수출 장부 결제금액은 운임·보험 포함
+        paid = numcol(d, 'payment_amount')
+        for idx, r in d.iterrows():
+            for c in ('ck_code', 'global_code', 'doojin_code'):
+                add(maps[kind], r.get(c), amt[idx], paid[idx], r.get('supplier'))
+            add(maps['inv'][kind], r.get('invoice_no'), amt[idx], paid[idx], r.get('supplier'))
+    if tri_df is not None and not tri_df.empty:
+        for _, r in tri_df.iterrows():
+            a_, p_ = pd.to_numeric(r['오픈금액'], errors='coerce'), pd.to_numeric(r['결제금액(합계)'], errors='coerce')
+            add(maps['삼각'], r['CK관리번호'], a_, p_, r['수입자'])
+            add(maps['inv']['삼각'], r['InvoiceNo'], a_, p_, r['수입자'])
+    return maps
+
+def haitai_crosscheck(ht, maps):
+    """정산 장부 전체 줄을 앱(수입장부)과 맞춰본다. 해태번호(CK-HT###)가 앱 Invoice에 있으면 그 건끼리, 없으면 관리번호로 비교한다.
+    반환: (결과 DataFrame, 앱에만 있는 해태 건 DataFrame)"""
+    led = ht.copy()
+    led['_key'] = led['grp_code'].map(_norm_code)
+    led['_hk'] = (led['grp_ht'] if 'grp_ht' in led.columns else led['ht_code']).fillna('').map(_norm_code)
+    type_map = {'수출': ['수출'], '반송수출': ['수출'], '삼각': ['삼각'], '수입': ['수입'], '선적': ['수입']}
+    order_default = ['삼각', '수출', '수입']
+    kinds_of = lambda typ: type_map.get(typ, order_default)
+
+    def inv_hit(hk, typ):
+        return next((k for k in kinds_of(typ) if hk and hk in maps['inv'][k]), None)
+
+    led['_gkey'] = [('#' + hk) if inv_hit(hk, t) else k for hk, k, t in zip(led['_hk'], led['_key'], led['grp_type'])]
+    grp = led.groupby(['sec_idx', '_gkey', 'grp_type']).agg(l_amt=('amount', 'sum'), l_rcv=('received', 'sum'), l_rec=('receivable', 'sum')).reset_index()
+    res = {}
+    for sec, gk, typ, l_amt, l_rcv, l_rec in zip(grp['sec_idx'], grp['_gkey'], grp['grp_type'], grp['l_amt'], grp['l_rcv'], grp['l_rec']):
+        l_amt, l_rcv, l_rec = float(l_amt or 0), float(l_rcv or 0), float(l_rec or 0)
+        if gk in ('', '-'):
+            res[(sec, gk, typ)] = (None, None, '— 관리번호 없음'); continue
+        kinds = kinds_of(typ)
+        if gk.startswith('#'):
+            hk = gk[1:]; hit = inv_hit(hk, typ); a = maps['inv'][hit][hk]; other = None
+        else:
+            hit = next((k for k in kinds if gk in maps[k]), None)
+            a = maps[hit][gk] if hit else None
+            other = next((k for k in ('삼각', '수출', '수입') if k not in kinds and gk in maps[k]), None)
+        a_amt = a['a_amt'] if a else None
+        a_paid = a['a_paid'] if a else None
+        tol = max(1.0, l_amt * 0.001)
+        if l_amt <= 0:
+            msg = '⏳ 금액 미확정'
+        elif not a:
+            msg = f"🔁 구분 불일치 (앱: {other})" if other else '❌ 앱 미등록'
+        elif abs(a_amt - l_amt) > tol:
+            msg = f"⚠️ 금액 차이 (앱 {a_amt:,.0f} / 장부 {l_amt:,.0f})"
+        elif a_paid and typ != '수출' and abs(a_paid - l_rcv) > tol:      # 수출은 결제가 블록(관리번호) 단위로 기록돼 건별 비교에서 제외
+            msg = f"⚠️ 정산 차이 (앱 결제 {a_paid:,.0f} / 장부 {l_rcv:,.0f})"
+        elif l_rec > 0.5:
+            msg = f"💰 미정산 {l_rec:,.0f}"
+        else:
+            msg = '✅ 일치'
+        res[(sec, gk, typ)] = (a_amt, a_paid, msg)
+    gks = list(zip(led['sec_idx'], led['_gkey'], led['grp_type']))
+    led['앱 금액($)'] = [res.get(k, (None, None, ''))[0] for k in gks]
+    led['앱 결제($)'] = [res.get(k, (None, None, ''))[1] for k in gks]
+    led['크로스체크'] = [res.get(k, (None, None, ''))[2] for k in gks]
+    led['앱 미결제($)'] = led['앱 금액($)'] - led['앱 결제($)']
+    dup = led.duplicated(['sec_idx', '_gkey', 'grp_type'], keep='first')
+    led.loc[dup, ['앱 금액($)', '앱 결제($)', '앱 미결제($)']] = np.nan
+
+    led_keys = set(led['_key']) | set(led['_hk'])
+    pat = re.compile(r'해태|haita', re.I)
+    only = []
+    for kind in ('수출', '삼각', '수입'):
+        for k, v in maps[kind].items():
+            buyers = ', '.join(sorted(v['buyers']))
+            if k in led_keys or not pat.search(buyers): continue
+            invs = [i for i, iv in maps['inv'][kind].items() if i in led_keys and iv['buyers'] & v['buyers']]
+            if invs: continue
+            only.append((kind, k, buyers, v['a_amt'], v['a_paid']))
+    app_only = pd.DataFrame(only, columns=['구분', '관리번호', '바이어/수출자', '앱 금액($)', '앱 결제($)'])
+    return led, app_only
+
+HT_FIELDS = [('grp_code', '관리번호'), ('ht_code', '번호'), ('product_name', '품명'), ('origin', '원산지'), ('qty', '수량'), ('etd', 'E.T.D.'), ('eta', 'E.T.A.'),
+             ('amount', '결제금액($)'), ('received', '수금액($)'), ('receivable', '미수금액($)'), ('unsent', '미송금액($)'), ('balance', '정산잔액($)'),
+             ('remit_date', '송금일'), ('grp_type', '타입'), ('bank', '은행'), ('note', '비고')]
+HT_MONEY = ['amount', 'received', 'receivable', 'unsent', 'balance']
+
+def render_haitai_section(sec_title, headers, v_all, kp):
+    """한 구역을 원본 엑셀의 열 이름/순서 그대로 보여주고, 앱 크로스체크 열을 덧붙인다."""
+    hdr = list(headers or []) + [''] * 17
+    labels, used = {}, {}
+    for pos, (field, default) in enumerate(HT_FIELDS):
+        lab = hdr[pos].strip() if pos < len(hdr) and hdr[pos].strip() else default
+        lab = lab.replace('\n', ' ')
+        if lab in used: lab = f"{lab} ({used[lab] + 1})"
+        used[lab.split(' (')[0]] = used.get(lab.split(' (')[0], 0) + 1
+        labels[field] = lab
+    labels['grp_type'] = hdr[13].strip() or '타입'
+    v = v_all.copy()
+    v['연도'] = pd.to_numeric(v['grp_code'].astype(str).str.extract(r'(?:^|-)(\d{2})\d{2}')[0], errors='coerce') + 2000
+
+    types = sorted(t for t in v['grp_type'].unique() if t)
+    years = sorted([int(y) for y in v['연도'].dropna().unique()], reverse=True)
+    this_y = get_kst_today().year
+    fa, fb, fc = st.columns([2, 2, 2])
+    sel_types = fa.multiselect("타입", types, default=[], key=f"{kp}_types", placeholder="전체")
+    sel_years = fb.multiselect("관리번호 연도", years, default=[y for y in years if y >= this_y - 1], key=f"{kp}_years")
+    only_open = fc.checkbox("미정산 · 불일치 건만", value=False, key=f"{kp}_open")
+    kw = st.text_input("🔍 검색 (관리번호, 품명, 번호 등)", key=f"{kp}_kw")
+    if sel_types: v = v[v['grp_type'].isin(sel_types)]
+    if sel_years: v = v[v['연도'].isin(sel_years) | v['연도'].isna()]
+    if str(kw or '').strip(): v = v[keyword_mask(v[['grp_code', 'ck_code', 'ht_code', 'product_name', 'origin', 'bank', 'note']], kw)]
+    if only_open: v = v[v['크로스체크'] != '✅ 일치']
+
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric(labels['amount'], f"{v['amount'].sum():,.0f}")
+    m2.metric(labels['received'], f"{v['received'].sum():,.0f}")
+    m3.metric(labels['receivable'], f"{v['receivable'].sum():,.0f}")
+    m4.metric("확인 필요", f"{int((~v['크로스체크'].isin(['✅ 일치', '— 관리번호 없음'])).sum())}줄")
+
+    cols = [(f, labels[f]) for f, _ in HT_FIELDS if not (f == 'unsent' and v['unsent'].isna().all())]
+    cols += [('앱 금액($)', '앱 금액($)'), ('앱 결제($)', '앱 결제($)'), ('앱 미결제($)', '앱 미결제($)'), ('크로스체크', '크로스체크')]
+    if v['extra'].astype(str).str.strip().ne('').any(): cols.insert(len(cols) - 4, ('extra', hdr[16].strip() or '기타'))
+    show = v[[c for c, _ in cols]].rename(columns=dict(cols))
+    cfg = {lab: st.column_config.NumberColumn(lab, format="%.2f") for f, lab in cols if f in HT_MONEY + ['앱 금액($)', '앱 결제($)', '앱 미결제($)']}
+    st.caption(f"{len(show)}줄 표시")
+    st.dataframe(show, use_container_width=True, hide_index=True, height=520, column_config=cfg, key=f"{kp}_df")
+
+# ==========================================
+# 수입장부 엑셀(25·26년)의 '수출' / '삼각'(+두진) 시트 가져오기
+# ==========================================
+def _lbl(v):
+    return re.sub(r'\s+', '', str(v if v is not None else ''))
+
+class _LedgerSheet:
+    """머리글(3행) 이름으로 열을 찾는 시트 래퍼. 같은 이름이 여러 번 나오면 nth로 구분한다."""
+    def __init__(self, ws):
+        self.ws = ws
+        self.hdr_row = next((r for r in range(1, 8) if {'CK', '품명'} <= {_lbl(ws.cell(r, c).value) for c in range(1, ws.max_column + 1)}), None)
+        self.cols = {}
+        if self.hdr_row:
+            for c in range(1, ws.max_column + 1):
+                lab = _lbl(ws.cell(self.hdr_row, c).value)
+                if lab: self.cols.setdefault(lab, []).append(c)
+    def has(self, *labels):
+        return any(l in self.cols for l in labels)
+    def col(self, *labels, nth=0):
+        for l in labels:
+            if l in self.cols and len(self.cols[l]) > nth: return self.cols[l][nth]
+        return None
+    def get(self, r, *labels, nth=0, offset=0):
+        c = self.col(*labels, nth=nth)
+        return self.ws.cell(r, c + offset).value if c else None
+
+def _txt(v):
+    return '' if v is None or (isinstance(v, float) and pd.isna(v)) else str(v).strip()
+
+def _num(v):
+    if v is None or v == '': return 0.0
+    try: return float(str(v).replace(',', '').strip())
+    except ValueError: return 0.0
+
+def _ld_date(v, base, mode='after'):
+    """수입장부의 날짜 셀 -> 'YYYY-MM-DD'. 'yy/mm/dd'와 연도 없는 'm/d' 모두 처리."""
+    if v is None or str(v).strip() == '': return None
+    return parse_md_date(v, base, mode)
+
+def _code_base(code):
+    m = re.search(r'(?:^|-)(\d{2})(\d{2})', str(code or ''))
+    if m:
+        try: return _date(2000 + int(m.group(1)), max(1, min(12, int(m.group(2)))), 1)
+        except ValueError: pass
+    return get_kst_today()
+
+def _is_sale_code(code):
+    return bool(re.search(r'HT\d', str(code or ''), re.I))
+
+def _read_ledger_items(ls):
+    """시트의 품목 줄을 읽는다. 관리번호가 비어 있는 줄은 위 줄의 번호를 이어받고, 운임/보험/계 줄은 건너뛴다."""
+    items, cur = [], ('', '', '')
+    ws = ls.ws
+    for r in range(ls.hdr_row + 1, ws.max_row + 1):
+        name = _txt(ls.get(r, '품명'))
+        codes = (_txt(ls.get(r, 'CK')), _txt(ls.get(r, '글로벌')), _txt(ls.get(r, '두진')))
+        if any(codes): cur = codes
+        if not name or name in ('운임', '보험', '계'): continue
+        items.append(dict(row=r, ck=cur[0], gl=cur[1], dj=cur[2], name=name, ls=ls))
+    return items
+
+def _row_fields(ls, r):
+    return dict(row=r)
+
+def parse_export_sheet(ws, source):
+    """'수출' 시트 -> 수출 장부(export_schedules) 입력용 dict 목록"""
+    ls = _LedgerSheet(ws)
+    if not ls.hdr_row: return []
+    out, freight_by_code, last_code = [], {}, ''
+    # 운임/보험 줄 (블록의 첫 품목 줄에 운임을, 보험은 비고에 덧붙인다)
+    block_extra, cur_code = {}, ''
+    for r in range(ls.hdr_row + 1, ws.max_row + 1):
+        codes = (_txt(ls.get(r, 'CK')), _txt(ls.get(r, '글로벌')), _txt(ls.get(r, '두진')))
+        if any(codes): cur_code = '|'.join(codes)
+        nm = _txt(ls.get(r, '품명'))
+        if nm in ('운임', '보험'):
+            block_extra.setdefault(cur_code, {})[nm] = _num(ls.get(r, '금액'))
+    first_seen = set()
+    for it in _read_ledger_items(ls):
+        r = it['row']
+        code_key = '|'.join((it['ck'], it['gl'], it['dj']))
+        base = _code_base(it['ck'] or it['gl'] or it['dj'])
+        eta = _ld_date(ls.get(r, 'ETA'), base)
+        etd = _ld_date(ls.get(r, '선적일'), base)
+        base2 = datetime.strptime(eta, '%Y-%m-%d').date() if eta else base
+        dec_c = ls.col('신고번호')
+        decl = []
+        if dec_c:
+            dd, dn = _ld_date(ls.ws.cell(r, dec_c).value, base2), _txt(ls.ws.cell(r, dec_c + 1).value)
+            if dd or dn: decl.append({'date': dd, 'no': dn})
+        extra = block_extra.get(code_key, {}) if code_key not in first_seen else {}
+        first_seen.add(code_key)
+        note = _txt(ls.get(r, '비고'))
+        out.append(dict(
+            source=source, row=r, ck_code=it['ck'], global_code=it['gl'], doojin_code=it['dj'], supplier=_txt(ls.get(r, '수입자')),
+            name=it['name'], origin=_txt(ls.get(r, '원산지')), size=_txt(ls.get(r, '사이즈')), packing=_txt(ls.get(r, 'Packing')),
+            quantity=_num(ls.get(r, '수량')), unit=_txt(ls.get(r, '단위', nth=0)), unit_price=_num(ls.get(r, '단가(USD)')),
+            unit2=_txt(ls.get(r, '단위', nth=1)), open_amount=_num(ls.get(r, '금액')), tt_check=_txt(ls.get(r, 'T/T')),
+            at_sight=_txt(ls.get(r, 'AtSight')), open_date=_ld_date(ls.get(r, '개설일'), base2, 'before'), lc_no=_txt(ls.get(r, 'L/C No.')),
+            invoice_no=_txt(ls.get(r, 'InvoiceNo.', 'InvoiceNo')), bl_no=_txt(ls.get(r, 'B/LNo.', 'B/LNo')), etd=etd, expected_date=eta,
+            destination=_txt(ls.get(r, '도착지')), payment_date=_ld_date(ls.get(r, '결제일'), base2), payment_amount=_num(ls.get(r, '결제금액')),
+            exchange_rate=_num(ls.get(r, '환율', nth=1)) or _num(ls.get(r, '환율')), balance=_num(ls.get(r, '잔액')), note=note,
+            freight=extra.get('운임', 0.0), insurance=(f"{extra['보험']:g}" if extra.get('보험') else ''), declaration_info=decl))
+    return out
+
+def parse_triangular_sheet(ws, source):
+    """'삼각'/'두진' 시트 -> [{cost: 원가(L/C 매입) 줄, sale: 해태 등 판매 줄}] 쌍 목록.
+    판매 줄은 관리번호가 'CK-HT740', 'GS-HT213'처럼 HT번호이고, 바로 앞의 원가 줄과 품목/사이즈로 짝을 맞춘다."""
+    ls = _LedgerSheet(ws)
+    if not ls.hdr_row: return []
+    recs = []
+    for it in _read_ledger_items(ls):
+        r = it['row']
+        code = it['ck'] or it['gl'] or it['dj']
+        base = _code_base(code)
+        eta = _ld_date(ls.get(r, 'ETA'), base)
+        base2 = datetime.strptime(eta, '%Y-%m-%d').date() if eta else base
+        etd = _ld_date(ls.get(r, 'ETD'), base2)
+        pay_date = _ld_date(ls.get(r, '결제일'), base2)
+        recs.append(dict(
+            source=source, row=r, ck=it['ck'], gl=it['gl'], dj=it['dj'], code=code, sale=_is_sale_code(code),
+            supplier=_txt(ls.get(r, '수출자(수입자)')), name=it['name'], origin=_txt(ls.get(r, '원산지')), size=_txt(ls.get(r, '사이즈')),
+            packing=_txt(ls.get(r, 'Packing')), open_qty=_num(ls.get(r, '오픈수량')), unit=_txt(ls.get(r, '단위', nth=0)),
+            doc_qty=_num(ls.get(r, '서류수량')), unit_price=_num(ls.get(r, '단가(USD)')), unit2=_txt(ls.get(r, '단위', nth=1)),
+            open_amount=_num(ls.get(r, '오픈금액')), doc_amount=_num(ls.get(r, '서류금액')), tt_check=_txt(ls.get(r, 'T/T')),
+            bank=_txt(ls.get(r, '은행')), usance=_txt(ls.get(r, 'Usance')), open_date=_ld_date(ls.get(r, '개설일'), base2, 'before'),
+            lc_no=_txt(ls.get(r, 'L/CNo.', 'L/CNo')), invoice_no=_txt(ls.get(r, 'InvoiceNo.', 'InvoiceNo')), bl_no=_txt(ls.get(r, 'B/LNo.', 'B/LNo')),
+            insurance=_txt(ls.get(r, '보험')), etd=etd, eta=eta, destination=_txt(ls.get(r, '도착지')),
+            actual_in_qty=_num(ls.get(r, '실입고수량', '실입고수', '실입고')), note=_txt(ls.get(r, '비고')),
+            doc_acceptance=_ld_date(ls.get(r, '서류인수'), base2), acceptance_rate=_num(ls.get(r, '인수수수료율')),
+            maturity_date=_ld_date(ls.get(r, '만기일'), base2), ext_maturity_date=_ld_date(ls.get(r, '연장만기일'), base2),
+            acceptance_fee=_num(ls.get(r, '인수수수료')), discount_fee=_num(ls.get(r, '인수할인료')),
+            payment_date=pay_date, payment_amount=_num(ls.get(r, '결제금액')), exchange_rate=_num(ls.get(r, '환율', nth=1)) or _num(ls.get(r, '환율')),
+            balance=_num(ls.get(r, '잔액')), arrival_exchange_rate=_num(ls.get(r, '도착일환율')), warehouse=_txt(ls.get(r, '창고'))))
+    pairs, i = [], 0
+    while i < len(recs):
+        if recs[i]['sale']:
+            pairs.append({'cost': None, 'sale': recs[i]}); i += 1; continue
+        costs = []
+        while i < len(recs) and not recs[i]['sale'] and (not costs or recs[i]['code'] == costs[0]['code']):
+            costs.append(recs[i]); i += 1
+        sales = []
+        while i < len(recs) and recs[i]['sale']:
+            sales.append(recs[i]); i += 1
+        left = list(sales)
+        for c in costs:
+            pick = next((s_ for s_ in left if _norm_key(s_['name']) == _norm_key(c['name']) and _norm_key(s_['size']) == _norm_key(c['size'])), None)
+            if pick is None and left and len(left) == len(costs) - costs.index(c) and len(costs) == len(sales):
+                pick = left[0]
+            if pick is not None: left.remove(pick)
+            pairs.append({'cost': c, 'sale': pick})
+        for s_ in left: pairs.append({'cost': None, 'sale': s_})
+    return pairs
+
+def _load_ledger_workbook(file_bytes):
+    import openpyxl
+    return openpyxl.load_workbook(io.BytesIO(file_bytes), data_only=True)
+
+def _link_key(code):
+    return _norm_code(code)
+
+def _find_import_for(imp_df, cost):
+    """원가 줄의 관리번호로 기존 수입 건을 찾는다 (같은 번호가 여러 줄이면 품명/사이즈로 고른다)."""
+    if imp_df is None or imp_df.empty or cost is None: return None
+    keys = {_link_key(cost['ck']), _link_key(cost['gl']), _link_key(cost['dj'])} - {''}
+    if not keys: return None
+    m = imp_df[(imp_df['ck_code'].map(_link_key).isin(keys)) | (imp_df['global_code'].map(_link_key).isin(keys)) | (imp_df['doojin_code'].map(_link_key).isin(keys))]
+    if m.empty: return None
+    exact = m[(m['product_name'].astype(str).map(_norm_key) == _norm_key(cost['name'])) & (m['size'].astype(str).map(_norm_key) == _norm_key(cost['size']))]
+    return int((exact if not exact.empty else m).iloc[0]['id'])
+
+def plan_triangular(pairs, imp_df, tri_df_all):
+    """각 쌍에 대해 '무엇을 할지'를 계산한다 (미리보기용)."""
+    plan = []
+    for p in pairs:
+        c, s_ = p['cost'], p['sale']
+        imp_id = _find_import_for(imp_df, c)
+        dup = False
+        if imp_id is not None and s_ is not None and tri_df_all is not None and not tri_df_all.empty:
+            t = tri_df_all[tri_df_all['수입ID'] == imp_id]
+            dup = bool((t['InvoiceNo'].astype(str).str.strip() == s_['invoice_no']).any()) if s_['invoice_no'] else False
+        if c is None: action = '⚠️ 원가 줄 없음 (건너뜀)'
+        elif s_ is None: action = '수입 건만 생성' if imp_id is None else '이미 등록 (판매 줄 없음)'
+        elif dup: action = '이미 등록됨 (건너뜀)'
+        elif imp_id is None: action = '수입 건 생성 + 삼각 태그 추가'
+        else: action = '기존 수입 건에 삼각 태그 추가'
+        plan.append(dict(pair=p, imp_id=imp_id, action=action))
+    return plan
+
+def register_triangular_plan(plan, only_new_products=True):
+    """미리보기에서 확인한 계획을 실제로 등록한다. 반환: (성공 건수, 메시지 목록)"""
+    done, msgs = 0, []
+    p_df = get_products_df()
+    for item in plan:
+        c, s_, imp_id, action = item['pair']['cost'], item['pair']['sale'], item['imp_id'], item['action']
+        if action.startswith(('이미', '⚠️')): continue
+        label = (c or s_)['code']
+        try:
+            if imp_id is None and c is not None:
+                p_row, how, cands = resolve_product_full(p_df, c['supplier'], c['name'], c['origin'], c['size'], c['packing'])
+                if p_row is not None: pid = p_row['ID']
+                elif how == 'ambiguous':
+                    msgs.append(f"{label}: 품목코드 후보가 여러 개라 건너뜀 ('{c['name']}' {c['size']})"); continue
+                else:
+                    variants = get_product_variants(p_df, c['name'])
+                    cat = str(variants.iloc[0]['카테고리']) if not variants.empty and pd.notna(variants.iloc[0]['카테고리']) else None
+                    un = str(variants.iloc[0]['단위']) if not variants.empty and pd.notna(variants.iloc[0]['단위']) else None
+                    ok_np, new_code, err_np = register_product_variant(c['name'], c['origin'], c['size'], cat, un)
+                    if not ok_np:
+                        msgs.append(f"{label}: 신규 품목 생성 실패 - {err_np}"); continue
+                    p_df = get_products_df()
+                    pid = p_df[p_df['품목코드'] == new_code].iloc[0]['ID']
+                    msgs.append(f"{label}: 🆕 임시 품목 {new_code} 생성 ('{c['name']}')")
+                arrived = c['actual_in_qty'] > 0
+                data = dict(
+                    product_id=pid, ck_code=c['ck'], global_code=c['gl'], doojin_code=c['dj'], supplier=c['supplier'], origin=c['origin'],
+                    size=c['size'], packing=c['packing'], quantity=c['open_qty'], open_qty=c['open_qty'], doc_qty=c['doc_qty'], unit=c['unit'],
+                    unit_price=c['unit_price'], unit2=c['unit2'], open_amount=c['open_amount'], doc_amount=c['doc_amount'], tt_check=c['tt_check'],
+                    bank=c['bank'], usance=c['usance'], open_date=c['open_date'], lc_no=c['lc_no'], invoice_no=c['invoice_no'], bl_no=c['bl_no'],
+                    insurance=c['insurance'], etd=c['etd'], expected_date=c['eta'] or (s_['eta'] if s_ else None) or get_kst_today().strftime('%Y-%m-%d'),
+                    eta_tbd=not (c['eta'] or (s_ and s_['eta'])), destination=c['destination'], actual_in_qty=c['actual_in_qty'], note=c['note'],
+                    doc_acceptance=c['doc_acceptance'], acceptance_rate=c['acceptance_rate'], maturity_date=c['maturity_date'],
+                    ext_maturity_date=c['ext_maturity_date'], acceptance_fee=c['acceptance_fee'], discount_fee=c['discount_fee'],
+                    payment_date=c['payment_date'], payment_amount=c['payment_amount'], exchange_rate=c['exchange_rate'], balance=c['balance'],
+                    arrival_exchange_rate=c['arrival_exchange_rate'], warehouse=c['warehouse'],
+                    status='ARRIVED' if arrived else 'PENDING', no_stock_sync=True, clearance_info=[], declaration_info=[])
+                st.session_state.pop('_last_saved_id', None)
+                ok, msg = save_schedule(data)
+                if not ok:
+                    msgs.append(f"{label}: 수입 건 저장 실패 - {msg}"); continue
+                imp_id = st.session_state.get('_last_saved_id')
+            if s_ is not None and imp_id is not None:
+                pays = [{'date': s_['payment_date'], 'amount': s_['payment_amount'], 'rate': s_['exchange_rate']}] if (s_['payment_date'] or s_['payment_amount']) else []
+                ok, msg = save_triangular_trade(dict(
+                    import_id=imp_id, ck_code=(c['ck'] or c['gl'] or c['dj']) if c else s_['code'], origin=(c or s_)['origin'], product_name=(c or s_)['name'],
+                    importer=s_['supplier'], size=s_['size'], packing=s_['packing'], open_qty=s_['open_qty'], unit=s_['unit'],
+                    open_amount=s_['open_amount'], invoice_no=s_['invoice_no'] or s_['code'], eta=s_['eta'], payments=pays, note=s_['note']), None)
+                if not ok:
+                    msgs.append(f"{label}: 삼각 태그 저장 실패 - {msg}"); continue
+            done += 1
+        except Exception as e:
+            msgs.append(f"{label}: 오류 - {e}")
+    return done, msgs
+
+def plan_export(items, exp_df):
+    keys = set()
+    if exp_df is not None and not exp_df.empty:
+        for r in exp_df.itertuples():
+            keys.add((_norm_code(r.ck_code), round(float(r.quantity or 0), 3), _norm_key(r.size), _norm_key(r.packing), _norm_code(r.invoice_no)))
+    out = []
+    for it in items:
+        k = (_norm_code(it['ck_code'] or it['global_code'] or it['doojin_code']), round(it['quantity'], 3), _norm_key(it['size']), _norm_key(it['packing']), _norm_code(it['invoice_no']))
+        out.append(dict(item=it, action='이미 등록됨 (건너뜀)' if k in keys else '신규 등록'))
+    return out
+
+def register_export_plan(plan):
+    done, msgs = 0, []
+    p_df = get_products_df()
+    for pl in plan:
+        if pl['action'] != '신규 등록': continue
+        it = pl['item']
+        label = it['ck_code'] or it['global_code'] or it['doojin_code']
+        try:
+            p_row, how, _ = resolve_product_full(p_df, '', it['name'], it['origin'], it['size'], it['packing'])
+            pid = int(p_row['ID']) if p_row is not None else None
+            note = it['note']
+            if pid is None: note = (f"[품명: {it['name']}] " + note).strip()
+            eta = it['expected_date']
+            status = 'ARRIVED' if eta and datetime.strptime(eta, '%Y-%m-%d').date() <= get_kst_today() else 'PENDING'
+            data = {k: it[k] for k in ('ck_code', 'global_code', 'doojin_code', 'supplier', 'origin', 'size', 'packing', 'quantity', 'unit', 'unit_price',
+                                       'unit2', 'open_amount', 'tt_check', 'at_sight', 'open_date', 'lc_no', 'invoice_no', 'bl_no', 'etd', 'expected_date',
+                                       'destination', 'payment_date', 'payment_amount', 'exchange_rate', 'balance', 'freight', 'insurance', 'declaration_info')}
+            data.update(product_id=pid, open_qty=it['quantity'], note=note, status=status)
+            if not data['expected_date']: data['expected_date'] = None
+            ok, msg = save_schedule(data, None, 'export_schedules')
+            if ok: done += 1
+            else: msgs.append(f"{label}: 저장 실패 - {msg}")
+        except Exception as e:
+            msgs.append(f"{label}: 오류 - {e}")
+    return done, msgs
+
+def render_ledger_importer(kind):
+    """수출 / 삼각무역 탭 공용: 수입장부 엑셀(25·26년)을 올려 해당 시트를 읽고, 미리보기 후 등록한다."""
+    sheets = ['수출'] if kind == '수출' else ['삼각', '두진']
+    with st.expander(f"📥 수입장부 엑셀에서 {kind} 건 가져오기 (25년 · 26년 수입장부)", expanded=False):
+        st.caption(f"수입장부 파일의 {' / '.join(repr(x) for x in sheets)} 시트를 읽어 등록합니다. 먼저 미리보기를 확인한 뒤 '등록 실행'을 누르세요. "
+                   "이미 등록된 건은 자동으로 건너뜁니다." + ("" if kind == '수출' else
+                   " 삼각 건은 원가(L/C 매입) 줄 → 수입 건, 해태 판매 줄 → 삼각무역 부가정보(Tag)로 들어갑니다."))
+        files = st.file_uploader("수입장부 파일 (여러 개 선택 가능)", type=['xlsx'], accept_multiple_files=True, key=f"li_{kind}_files")
+        pk = f"li_{kind}_plan"
+        if files and st.button("📑 파일 분석 / 미리보기", key=f"li_{kind}_scan"):
+            items, notes = [], []
+            for f in files:
+                try:
+                    wb = _load_ledger_workbook(f.getvalue())
+                    for sn in sheets:
+                        if sn not in wb.sheetnames: continue
+                        src = f"{f.name} · {sn}"
+                        if kind == '수출': items += parse_export_sheet(wb[sn], src)
+                        else: items += parse_triangular_sheet(wb[sn], src)
+                except Exception as e:
+                    notes.append(f"{f.name}: 읽기 오류 - {e}")
+            if kind == '수출': st.session_state[pk] = plan_export(items, get_schedule_data('export_schedules', 'ALL'))
+            else: st.session_state[pk] = plan_triangular(items, get_schedule_data('import_schedules', 'ALL'), get_all_triangular_trades())
+            for n in notes: st.error(n)
+        plan = st.session_state.get(pk)
+        if not plan: return
+        if kind == '수출':
+            prev = pd.DataFrame([{'처리': p['action'], '출처': p['item']['source'], '관리번호': p['item']['ck_code'] or p['item']['global_code'] or p['item']['doojin_code'],
+                                  '수입자': p['item']['supplier'], '품명': p['item']['name'], '원산지': p['item']['origin'], '사이즈': p['item']['size'],
+                                  '수량': p['item']['quantity'], '금액': p['item']['open_amount'], 'Invoice': p['item']['invoice_no'], '선적일': p['item']['etd'],
+                                  'ETA': p['item']['expected_date'], '결제일': p['item']['payment_date'], '결제금액': p['item']['payment_amount']} for p in plan])
+            n_new = int((prev['처리'] == '신규 등록').sum()) if not prev.empty else 0
+        else:
+            rows = []
+            for p in plan:
+                c, s_ = p['pair']['cost'], p['pair']['sale']
+                rows.append({'처리': p['action'], '출처': (c or s_)['source'], '원가 관리번호': (c['code'] if c else ''), '공급자': (c['supplier'] if c else ''),
+                             '품명': (c or s_)['name'], '사이즈': (c or s_)['size'], '원가 금액': (c['open_amount'] if c else None), '은행': (c['bank'] if c else ''),
+                             '만기일': (c['maturity_date'] if c else None), '판매 번호': (s_['code'] if s_ else ''), '수입자(판매처)': (s_['supplier'] if s_ else ''),
+                             '판매 금액': (s_['open_amount'] if s_ else None), '판매 결제일': (s_['payment_date'] if s_ else None),
+                             '판매 결제금액': (s_['payment_amount'] if s_ else None)})
+            prev = pd.DataFrame(rows)
+            n_new = int((~prev['처리'].str.startswith(('이미', '⚠️'))).sum()) if not prev.empty else 0
+        st.markdown(f"**{len(prev)}건 중 신규 등록 대상 {n_new}건**")
+        st.dataframe(prev, use_container_width=True, hide_index=True, height=360)
+        if n_new == 0:
+            st.info("새로 등록할 건이 없습니다.")
+        elif st.button(f"✅ 등록 실행 ({n_new}건)", type="primary", key=f"li_{kind}_run"):
+            with st.spinner("등록 중..."):
+                done, msgs = register_export_plan(plan) if kind == '수출' else register_triangular_plan(plan)
+            st.session_state.pop(pk, None)
+            get_schedule_data.clear()
+            st.success(f"{done}건 등록 완료")
+            if msgs:
+                with st.expander(f"안내 / 실패 {len(msgs)}건"):
+                    for m in msgs: st.write(f"- {m}")
 
 # --- 엑셀 파싱 함수 (복원) ---
 def parse_import_full_excel(df):
@@ -1477,7 +2309,7 @@ if not st.session_state['logged_in']:
             st.session_state['import_user'] = _restored
 
 if not st.session_state['logged_in']:
-    st.title("🚢 수입/수출 통합 관리 시스템")
+    st.title("🚢 해마팀 업무관리")
     st.markdown("### 🔐 로그인")
     st.caption("재고장과 동일한 사번/이름을 사용합니다. 접근 권한이 없는 계정은 관리자에게 문의하세요.")
     with st.form("import_login_form"):
@@ -1509,7 +2341,7 @@ with st.sidebar:
 # 2. 메인 UI 구성 (st.radio로 탭 대체 - Key 기반)
 # ==========================================
 
-st.title("🚢 수입/수출 통합 관리 시스템")
+st.title("🚢 해마팀 업무관리")
 
 # 탭 메뉴 정의
 MENU_OPTIONS = [
@@ -1518,29 +2350,34 @@ MENU_OPTIONS = [
     "수출",
     "삼각무역",
     "수입 등록/관리",
+    "결제달력",
+    "해태 정산",
     "품목 관리"
 ]
+# 품목 관리는 관리자(최승두)에게만 보인다
+IS_ADMIN = str(st.session_state['import_user'].get('name', '')).strip() == '최승두'
+VISIBLE_MENU = [m for m in MENU_OPTIONS if m != "품목 관리" or IS_ADMIN]
 
 # [핵심] 네비게이션 상태 분리 (active_tab: 논리적 탭 / nav_pills: 위젯 키)
 if 'active_tab' not in st.session_state:
-    st.session_state['active_tab'] = MENU_OPTIONS[0]
+    st.session_state['active_tab'] = VISIBLE_MENU[0]
 
 # 탭 변경 콜백 (위젯 -> 상태 동기화). 선택된 알약을 다시 눌러 해제(None)해도 현재 탭을 유지한다.
 def on_tab_change():
     v = st.session_state.get('nav_pills')
-    if v in MENU_OPTIONS:
+    if v in VISIBLE_MENU:
         st.session_state['active_tab'] = v
 
 # 다른 탭에서 프로그램으로 이동 요청이 온 경우(예: 장부에서 행 선택): 위젯 생성 전에 선택값까지 함께 바꾼다.
 if 'nav_goto' in st.session_state:
     _goto = st.session_state.pop('nav_goto')
-    if _goto in MENU_OPTIONS:
+    if _goto in VISIBLE_MENU:
         st.session_state['active_tab'] = _goto
         st.session_state['nav_pills'] = _goto
         request_scroll_top()
-if st.session_state['active_tab'] not in MENU_OPTIONS:
-    st.session_state['active_tab'] = MENU_OPTIONS[0]
-if st.session_state.get('nav_pills') not in MENU_OPTIONS:   # 최초 진입 또는 선택 해제(None) 시 현재 탭으로 복원
+if st.session_state['active_tab'] not in VISIBLE_MENU:
+    st.session_state['active_tab'] = VISIBLE_MENU[0]
+if st.session_state.get('nav_pills') not in VISIBLE_MENU:   # 최초 진입 또는 선택 해제(None) 시 현재 탭으로 복원
     st.session_state['nav_pills'] = st.session_state['active_tab']
 
 # [중요] 데이터프레임 선택 초기화용 키
@@ -1550,7 +2387,7 @@ if 'df_key_tracker' not in st.session_state:
 # 네비게이션 (알약 버튼)
 st.pills(
     "메뉴 이동",
-    MENU_OPTIONS,
+    VISIBLE_MENU,
     selection_mode="single",
     label_visibility="collapsed",
     key="nav_pills",
@@ -1561,6 +2398,8 @@ apply_scroll_top()
 
 # 실제 뷰는 논리적 상태(active_tab)를 따름
 selected_tab = st.session_state['active_tab']
+if selected_tab == "품목 관리" and not IS_ADMIN:
+    selected_tab = st.session_state['active_tab'] = VISIBLE_MENU[0]
 
 # --- TAB 1: 수입진행상황 ---
 if selected_tab == MENU_OPTIONS[0]:
@@ -1689,6 +2528,7 @@ elif selected_tab == MENU_OPTIONS[2]:
     st.info("💡 " + ("'상세/수정'을 누르면" if IS_MOBILE else "행을 클릭하면") + " 해당 건을 항목별 입력창에서 수정할 수 있습니다. 신규 건은 [신규 수출 등록] 버튼으로 등록하세요. "
             "'바이어(수입자)' 칸에는 바이어 정보를 입력하면 됩니다.")
 
+    render_ledger_importer('수출')
     df_export = get_schedule_data('export_schedules', 'ALL')
 
     def _xt(v): return '' if v is None or (not isinstance(v, str) and pd.isna(v)) else str(v)
@@ -1841,6 +2681,7 @@ elif selected_tab == MENU_OPTIONS[2]:
 elif selected_tab == MENU_OPTIONS[3]:
     st.markdown("### 📐 삼각무역 (부가 정보 관리)")
     st.markdown("기존 수입 건에 **삼각무역 관련 부가 정보(Tag)**를 연결하여 관리합니다. (건당 여러 개의 부가 정보 등록 가능)")
+    render_ledger_importer('삼각')
 
     with st.expander("📋 전체 삼각무역 등록 현황 (조회)", expanded=False):
         all_tri_df = get_all_triangular_trades()
@@ -1995,7 +2836,7 @@ elif selected_tab == MENU_OPTIONS[3]:
             if st.button(f"💾 정보 {action_txt} (Tag)", type="primary", key=f"{kp}_save"):
                 save_data = {
                     'import_id': selected_imp_id,
-                    'ck_code': target_row.get('ck_code'),
+                    'ck_code': target_row.get('ck_code') or target_row.get('global_code') or target_row.get('doojin_code'),
                     'origin': target_row.get('origin'),
                     'product_name': target_row.get('product_name'),
                     'importer': in_importer,
@@ -2354,10 +3195,12 @@ elif selected_tab == MENU_OPTIONS[4]:
                         avg_exchange_rate = c2.number_input("평균환율", value=float(data.get('avg_exchange_rate') or 0.0))
 
                     with ft4:
-                        st.markdown("<div class='form-header'>통관 정보</div>", unsafe_allow_html=True)
+                        st.markdown("<div class='form-header'>통관 정보 (필요하면 행 추가)</div>", unsafe_allow_html=True)
                         clr_data = st.session_state['clearance_list']
+                        clr_cnt_key = f"clr_cnt_{rec_key}"
+                        if clr_cnt_key not in st.session_state: st.session_state[clr_cnt_key] = max(1, len(clr_data))
                         new_clr_list = []
-                        for i in range(max(1, len(clr_data))):      # 기본 1줄 (이미 여러 건이 저장된 경우는 유실되지 않도록 그 개수만큼 표시)
+                        for i in range(st.session_state[clr_cnt_key]):
                             def_date = None; def_qty = 0.0; def_rate = 0.0
                             if i < len(clr_data):
                                 try:
@@ -2370,11 +3213,16 @@ elif selected_tab == MENU_OPTIONS[4]:
                             cq = cc2.number_input(f"수량 #{i+1}", value=def_qty, key=f"clr_q_{rec_key}_{i}")
                             cr = cc3.number_input(f"환율 #{i+1}", value=def_rate, key=f"clr_r_{rec_key}_{i}")
                             if cd or cq > 0: new_clr_list.append({"date": str(cd) if cd else None, "qty": cq, "rate": cr})
+                        cb1, cb2, _cb3 = st.columns([1, 1, 2])
+                        clr_add = cb1.form_submit_button("➕ 통관 행 추가", key=f"clr_add_{rec_key}", use_container_width=True)
+                        clr_del = cb2.form_submit_button("➖ 마지막 행 삭제", key=f"clr_del_{rec_key}", use_container_width=True) if st.session_state[clr_cnt_key] > 1 else False
 
-                        st.markdown("<div class='form-header'>수입신고 정보</div>", unsafe_allow_html=True)
+                        st.markdown("<div class='form-header'>수입신고 정보 (필요하면 행 추가)</div>", unsafe_allow_html=True)
                         decl_data = st.session_state['declaration_list']
+                        decl_cnt_key = f"decl_cnt_{rec_key}"
+                        if decl_cnt_key not in st.session_state: st.session_state[decl_cnt_key] = max(1, len(decl_data))
                         new_decl_list = []
-                        for i in range(max(1, len(decl_data))):
+                        for i in range(st.session_state[decl_cnt_key]):
                             d_def_date = None; d_def_no = ""
                             if i < len(decl_data):
                                 try:
@@ -2385,6 +3233,9 @@ elif selected_tab == MENU_OPTIONS[4]:
                             dd = dc1.date_input(f"신고일 #{i+1}", value=d_def_date, key=f"decl_d_{rec_key}_{i}")
                             dn = dc2.text_input(f"신고번호 #{i+1}", value=d_def_no, key=f"decl_n_{rec_key}_{i}")
                             if dd or dn: new_decl_list.append({"date": str(dd) if dd else None, "no": dn})
+                        db1, db2, _db3 = st.columns([1, 1, 2])
+                        decl_add = db1.form_submit_button("➕ 신고 행 추가", key=f"decl_add_{rec_key}", use_container_width=True)
+                        decl_del = db2.form_submit_button("➖ 마지막 행 삭제", key=f"decl_del_{rec_key}", use_container_width=True) if st.session_state[decl_cnt_key] > 1 else False
 
                         st.markdown("---")
                         note = st.text_area("비고 / 메모", value=data.get('note', ''), height=100)
@@ -2458,8 +3309,199 @@ elif selected_tab == MENU_OPTIONS[4]:
                                 request_scroll_top()
                                 st.rerun()
 
-# --- TAB 6: 품목 관리 ---
+                # 통관/신고 행 추가·삭제 (폼 제출로 현재 입력값은 유지된 채 행 수만 바뀐다)
+                if clr_add or clr_del or decl_add or decl_del:
+                    if clr_add: st.session_state[clr_cnt_key] += 1
+                    if clr_del:
+                        _n = st.session_state[clr_cnt_key] - 1
+                        for _p in ('clr_d', 'clr_q', 'clr_r'): st.session_state.pop(f"{_p}_{rec_key}_{_n}", None)
+                        st.session_state[clr_cnt_key] = _n
+                    if decl_add: st.session_state[decl_cnt_key] += 1
+                    if decl_del:
+                        _n = st.session_state[decl_cnt_key] - 1
+                        for _p in ('decl_d', 'decl_n'): st.session_state.pop(f"{_p}_{rec_key}_{_n}", None)
+                        st.session_state[decl_cnt_key] = _n
+                    st.rerun()
+
+# --- TAB 6: 결제달력 (신용장 / Usance 결제현황) ---
 elif selected_tab == MENU_OPTIONS[5]:
+    st.markdown("### 🗓️ 결제현황 달력 (신용장 / Usance)")
+    st.caption("수입 등록/관리의 개설은행·만기일(연장 만기일이 있으면 그 날짜)을 기준으로 자동 집계합니다. "
+               "결제일이 입력된 건은 회색 취소선(결제완료)으로 표시됩니다. 결제금액은 서류금액(없으면 오픈금액), 계 = 결제잔액 + 인수할인료입니다.")
+    # ---- 은행별 한도 · 수수료 현황 (수입장부 자동 집계) ----
+    lim_df, fee_df = get_bank_limits(), get_bank_fees()
+    summ = bank_limit_summary(lim_df, lc_usage_df(get_schedule_data('import_schedules', 'ALL')), fee_df)
+    st.markdown("#### 🏦 은행별 한도 · 수수료 현황")
+    st.caption("남은한도 = 총한도 − 사용중. 사용중은 수입장부에서 '결제일이 입력되지 않은 L/C'(Usance / At Sight 구분, 취소 건 제외)의 서류금액(없으면 오픈금액)이며, "
+               "수입장부가 바뀌면 자동으로 다시 계산됩니다. 총한도와 수수료율은 '한도 · 수수료 설정'에 입력한 값입니다.")
+    if summ.empty:
+        st.info("등록된 은행 한도가 없습니다. " + ("아래 '⚙️ 한도 · 수수료 설정'에서 은행별 총한도와 수수료율을 입력하세요." if IS_ADMIN else "관리자가 한도를 입력하면 표시됩니다."))
+    else:
+        tot = summ.groupby(['company', 'kind']).agg(총한도=('총한도', 'sum'), 사용=('used', 'sum')).reset_index()
+        tot = tot[tot['총한도'] > 0]
+        tot['_o'] = tot['company'].map({'CK': 0, '글로벌': 1, '두진': 2}).fillna(9)
+        tot = tot.sort_values(['_o', 'kind'], ascending=[True, True])
+        mcols = st.columns(max(1, min(4, len(tot))))
+        for i, r in enumerate(tot.itertuples()):
+            mcols[i % len(mcols)].metric(f"{r.company} {r.kind} 남은한도", f"{r.총한도 - r.사용:,.0f}",
+                                         f"총 {r.총한도:,.0f} · 사용 {r.사용:,.0f}", delta_color="off")
+        lim_show = summ.rename(columns={'company': '업체', '구분명': '은행', 'kind': '구분', 'used': '사용중', 'n': '사용 건수'})[
+            ['업체', '은행', '구분', '총한도', '사용중', '남은한도', '사용률', '사용 건수', '개설수수료(%)', '인수할인료(%)', '인수수수료(%)', '유산스이자', '선결제 환출', '비고']]
+        st.dataframe(lim_show, use_container_width=True, hide_index=True, column_config={
+            '총한도': st.column_config.NumberColumn('총한도', format="%.0f"), '사용중': st.column_config.NumberColumn('사용중', format="%.0f"),
+            '남은한도': st.column_config.NumberColumn('남은한도', format="%.0f"),
+            '사용률': st.column_config.ProgressColumn('사용률', format="%.0f%%", min_value=0, max_value=100)})
+        over = summ[(summ['남은한도'] < 0) & (summ['총한도'] > 0)]
+        if not over.empty:
+            st.warning("⚠️ 한도를 초과한 은행이 있습니다: " + ", ".join(f"{r.company} {r.bank_key}({r.kind}) {r.남은한도:,.0f}" for r in over.itertuples()))
+        if (summ['총한도'] <= 0).any():
+            st.caption("총한도가 0인 행은 아직 한도가 입력되지 않은 은행입니다.")
+    if IS_ADMIN:
+        with st.expander("⚙️ 한도 · 수수료 설정 (관리자)", expanded=lim_df.empty):
+            st.caption("은행키는 장부의 은행명을 통일하는 기준입니다(기업 / 국민 / 신한 / 우리 / 하나 / 수협 / 부산 / 농협송내 / 농협테크노). 같은 업체·은행·구분 행은 한도가 합산됩니다.")
+            ed_lim = st.data_editor(lim_df.rename(columns={'limit_amt': 'limit_amt'}), num_rows="dynamic", use_container_width=True, key="bank_limit_editor", column_config={
+                'company': st.column_config.SelectboxColumn('업체', options=['CK', '글로벌', '두진'], required=True),
+                'bank_key': st.column_config.TextColumn('은행키', required=True), 'label': st.column_config.TextColumn('표시명'),
+                'kind': st.column_config.SelectboxColumn('구분', options=['USANCE', 'AT SIGHT'], required=True),
+                'limit_amt': st.column_config.NumberColumn('총한도', format="%.0f"), 'note': st.column_config.TextColumn('비고')})
+            if st.button("한도 저장", key="bank_limit_save"):
+                ok_b, err_b = save_bank_table('bank_limits', ed_lim, LIMIT_COLS)
+                if ok_b: st.success("저장했습니다."); st.rerun()
+                else: st.error(err_b)
+            ed_fee = st.data_editor(fee_df, num_rows="dynamic", use_container_width=True, key="bank_fee_editor", column_config={
+                'company': st.column_config.SelectboxColumn('업체', options=['CK', '글로벌', '두진'], required=True),
+                'bank_key': st.column_config.TextColumn('은행키', required=True), 'label': st.column_config.TextColumn('표시명'),
+                'open_fee': '개설수수료(%)', 'discount_txt': '인수할인료(%) 약', 'discount_eff': '인수할인료(%) ≒', 'accept_fee': '인수수수료(%)',
+                'interest': '유산스이자(%)', 'refund_note': '선결제 환출'})
+            if st.button("수수료 저장", key="bank_fee_save"):
+                ok_b, err_b = save_bank_table('bank_fees', ed_fee, FEE_COLS)
+                if ok_b: st.success("저장했습니다."); st.rerun()
+                else: st.error(err_b)
+    st.markdown("---")
+
+    cal_all = build_pay_calendar_df(get_schedule_data('import_schedules', 'ALL'))
+    if cal_all.empty:
+        st.info("만기일이 입력된 수입 건이 없습니다. [수입 등록/관리]의 '결제/L/C' 탭에서 개설은행과 만기일을 입력하면 이곳에 표시됩니다.")
+    else:
+        today_ = get_kst_today()
+        lo = min(cal_all['due'].min().to_period('M'), pd.Period(today_, 'M'))
+        hi = max(cal_all['due'].max().to_period('M'), pd.Period(today_, 'M'))
+        periods = list(pd.period_range(lo, hi, freq='M'))
+        cur_idx = periods.index(pd.Period(today_, 'M'))
+        f1, f2, f3 = st.columns([2, 2, 2])
+        sel_p = f1.selectbox("월", periods, index=cur_idx, format_func=lambda p: f"{p.year}년 {p.month:02d}월", key="paycal_month")
+        sel_co = f2.radio("업체", ['전체', 'CK', '글로벌', '두진'], horizontal=True, key="paycal_co")
+        incl_done = f3.checkbox("결제완료 건 포함", value=True, key="paycal_done")
+        banks_all = sorted(cal_all['은행'].unique())
+        sel_banks = st.multiselect("은행 (비우면 전체)", banks_all, key="paycal_banks")
+
+        view = cal_all
+        if sel_co != '전체': view = view[view['업체'] == sel_co]
+        if sel_banks: view = view[view['은행'].isin(sel_banks)]
+        if not incl_done: view = view[~view['완료']]
+        mv = view[(view['due'].dt.year == sel_p.year) & (view['due'].dt.month == sel_p.month)]
+
+        k1, k2, k3, k4 = st.columns(4)
+        k1.metric("결제 건수", f"{len(mv)}건")
+        k2.metric("결제금액", f"{mv['결제금액'].sum():,.0f}")
+        k3.metric("인수할인료", f"{mv['인수할인료'].sum():,.0f}")
+        k4.metric("계 (결제잔액+인수할인료)", f"{mv['계'].sum():,.0f}")
+
+        # 은행 × 일자 결제 현황
+        st.markdown("#### 🏦 은행별 일자별 결제현황 (계)")
+        last_day = calendar.monthrange(sel_p.year, sel_p.month)[1]
+        if mv.empty:
+            st.info("해당 월에 결제 예정 건이 없습니다.")
+        else:
+            piv = mv.pivot_table(index='은행', columns=mv['due'].dt.day, values='계', aggfunc='sum', fill_value=0.0)
+            piv = piv.reindex(columns=range(1, last_day + 1), fill_value=0.0)
+            piv['합계'] = piv.sum(axis=1)
+            piv.loc['합계'] = piv.sum(axis=0)
+            piv.columns = [f"{c}일" if isinstance(c, (int, np.integer)) else c for c in piv.columns]
+            piv = piv.replace(0, np.nan)
+            st.dataframe(piv, use_container_width=True, column_config={c: st.column_config.NumberColumn(c, format="%.0f") for c in piv.columns})
+
+        mode = st.radio("보기", ["달력 (Excel 양식)", "은행별 달력"], horizontal=True, key="paycal_mode")
+        st.markdown(PAYCAL_CSS, unsafe_allow_html=True)
+        bank_txt = f" · 은행: {', '.join(sel_banks)}" if sel_banks else ""
+        co_txt = f" · 업체: {sel_co}" if sel_co != '전체' else ""
+        if mode.startswith("달력"):
+            st.markdown(pay_calendar_html(view, sel_p.year, sel_p.month, False, bank_txt + co_txt), unsafe_allow_html=True)
+        else:
+            if mv.empty:
+                st.info("해당 월에 결제 예정 건이 없습니다.")
+            for bk in sorted(mv['은행'].unique()):
+                sub = mv[mv['은행'] == bk]
+                with st.expander(f"🏦 {bk} — {len(sub)}건 · 계 {sub['계'].sum():,.0f}", expanded=True):
+                    st.markdown(pay_calendar_html(sub, sel_p.year, sel_p.month, True, f" · 은행: {bk}"), unsafe_allow_html=True)
+
+        if not mv.empty:
+            _buf = io.BytesIO()
+            mv.assign(결제일=mv['due'].dt.date).drop(columns=['due']).to_excel(_buf, index=False)
+            st.download_button("⬇️ 이 달 결제내역 엑셀 다운로드", _buf.getvalue(), file_name=f"결제달력_{sel_p.year}{sel_p.month:02d}.xlsx",
+                               mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+# --- TAB 7: 해태 정산 (미정산분 전체 구역 + 수입장부 자동 크로스체크) ---
+elif selected_tab == MENU_OPTIONS[6]:
+    st.markdown("### 🤝 해태 정산 현황")
+    st.caption("엑셀 '해태와 미정산분'의 '미정산분' 시트를 구역별로 그대로 보여주고, 수입장부(수입 · 수출 · 삼각)와 관리번호로 자동 크로스체크합니다. "
+               "'앱 금액 / 앱 결제 / 앱 미결제'와 '크로스체크'는 수입장부를 수정하면 바로 다시 계산됩니다.")
+    ht = get_haitai_df()
+    ht_secs = get_haitai_sections()
+    with st.expander("📥 정산 장부 업로드 (해태와 미정산분.xls / .xlsx)", expanded=ht.empty):
+        st.caption("'미정산분' 시트의 모든 구역(★/◎ 제목)을 읽습니다. 업로드하면 기존에 올려둔 정산 장부는 전체 교체됩니다.")
+        ht_file = st.file_uploader("파일 선택", type=['xls', 'xlsx'], key="haitai_upload")
+        if ht_file and st.button("정산 장부 반영", type="primary", key="haitai_apply"):
+            try:
+                ht_rows, ht_sections = parse_haitai_ledger(ht_file.getvalue(), ht_file.name)
+                ok_ht, err_ht = replace_haitai(ht_rows, ht_sections)
+                if ok_ht:
+                    st.success(f"{len(ht_sections)}개 구역 · {len(ht_rows)}줄 반영 완료")
+                    time.sleep(1)
+                    st.rerun()
+                else: st.error(f"반영 실패: {err_ht}")
+            except Exception as e:
+                st.error(f"파일 처리 오류: {e}")
+
+    if ht.empty or ht_secs.empty:
+        st.info("정산 장부가 아직 업로드되지 않았습니다. 위에서 '해태와 미정산분' 파일을 올려주세요.")
+    else:
+        maps_ht = haitai_app_maps(get_schedule_data('import_schedules', 'ALL'), get_schedule_data('export_schedules', 'ALL'), get_all_triangular_trades())
+        led_ht, app_only_ht = haitai_crosscheck(ht, maps_ht)
+
+        def _short_sec(t):
+            for a_, b_ in (('HAITAI SEAFOOD', '해태'), ('HAITAI SEA', '해태'), ('C.K. GLOBAL', 'CK'), ('GLOBAL SEAFOOD', '글로벌'), ('DOOJIN', '두진'),
+                           ('TAE HAN COPR', '태한'), ('<-', '←'), ('->', '→')):
+                t = t.replace(a_, b_)
+            return re.sub(r'^[★◎]\s*', '', t).strip()[:30]
+
+        sec_rows = ht_secs.to_dict('records')
+        # 구역별 요약 (확인 필요 건수)
+        summary = []
+        for sec in sec_rows:
+            part = led_ht[led_ht['sec_idx'] == sec['idx']]
+            summary.append({'구역': _short_sec(sec['title']), '기준일': sec['asof'], '줄 수': len(part),
+                            '결제금액($)': part['amount'].sum(), '수금(송금)액($)': part['received'].sum(),
+                            '미수(미송금)액($)': part['receivable'].sum(),
+                            '확인 필요': int((~part['크로스체크'].isin(['✅ 일치', '— 관리번호 없음'])).sum())})
+        st.dataframe(pd.DataFrame(summary), use_container_width=True, hide_index=True,
+                     column_config={c: st.column_config.NumberColumn(c, format="%.0f") for c in ['결제금액($)', '수금(송금)액($)', '미수(미송금)액($)']})
+        pick = st.radio("구역 선택", [s_['idx'] for s_ in sec_rows], horizontal=True, key="ht_sec_pick",
+                        format_func=lambda i: _short_sec(next(s_['title'] for s_ in sec_rows if s_['idx'] == i)))
+        cur = next(s_ for s_ in sec_rows if s_['idx'] == pick)
+        st.markdown(f"##### {cur['title']}  <span style='font-weight:400;opacity:.7'>{cur['asof']}</span>", unsafe_allow_html=True)
+        render_haitai_section(cur['title'], parse_json_field(cur['headers']), led_ht[led_ht['sec_idx'] == pick], f"ht{pick}")
+
+        st.markdown("#### 🧾 앱에는 있으나 정산 장부에 없는 해태 건")
+        st.caption("수입장부의 수출자 / 수출 바이어 / 삼각 수입자에 '해태'가 들어간 건 중, 관리번호가 정산 장부 어느 구역에도 없는 건입니다.")
+        if app_only_ht.empty:
+            st.success("해당하는 건이 없습니다.")
+        else:
+            st.dataframe(app_only_ht, use_container_width=True, hide_index=True,
+                         column_config={c: st.column_config.NumberColumn(c, format="%.2f") for c in ['앱 금액($)', '앱 결제($)']})
+
+# --- TAB 8: 품목 관리 (관리자 전용) ---
+elif selected_tab == MENU_OPTIONS[7]:
     st.markdown("### 📦 시스템 품목 관리")
     st.caption("품목코드는 '품명' 단위가 아니라 **품명+원산지+사이즈** 조합 단위로 부여됩니다 (같은 품명도 원산지/사이즈가 다르면 코드가 다릅니다).")
     col_p1, col_p2 = st.columns([1, 2])
