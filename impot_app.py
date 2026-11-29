@@ -3531,7 +3531,7 @@ elif selected_tab == MENU_OPTIONS[5]:
     else:
         today_ = get_kst_today()
         lo = min(cal_all['due'].min().to_period('M'), pd.Period(today_, 'M'))
-        hi = max(cal_all['due'].max().to_period('M'), pd.Period(today_, 'M'))
+        hi = max(cal_all['due'].max().to_period('M'), pd.Period(today_, 'M') + 12)   # 결제 예정이 없는 앞으로의 달도 선택 가능 (오늘 기준 12개월 뒤까지)
         periods = list(pd.period_range(lo, hi, freq='M'))
         cur_idx = periods.index(pd.Period(today_, 'M'))
         f1, f2, f3 = st.columns([2, 2, 2])
