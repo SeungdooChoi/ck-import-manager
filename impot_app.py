@@ -11,6 +11,7 @@ import json
 import uuid
 import html as _html
 import itertools
+import streamlit.components.v1 as components
 
 # ==========================================
 # 0. 기본 설정 및 스타일
@@ -520,19 +521,21 @@ def upsert_product_code_master(rows):
         rollback_session()
         return ok_cnt, fail + [str(e)]
 
-@st.cache_data(ttl=30)
+@st.cache_data(ttl=120)
 def get_schedule_data(table_name='import_schedules', status_filter='ALL'):
-    """데이터 조회 (수입/수출 공용). 저장/삭제 시 get_schedule_data.clear()로 무효화됨"""
+    """데이터 조회 (수입/수출 공용). 저장/삭제 시 get_schedule_data.clear()로 무효화됨.
+    삼각무역 건수는 행마다 서브쿼리를 돌리지 않고 한 번에 집계해서 JOIN한다."""
     with conn.session as s:
-        # 수입인 경우 삼각무역 태그 존재 여부 확인
-        extra_col = ""
+        extra_col = extra_join = ""
         if table_name == 'import_schedules':
-            extra_col = ", (SELECT COUNT(*) FROM triangular_trades WHERE import_id = s.id) as tri_cnt"
+            extra_col = ", COALESCE(t.tri_cnt, 0) AS tri_cnt"
+            extra_join = "LEFT JOIN (SELECT import_id, COUNT(*) AS tri_cnt FROM triangular_trades GROUP BY import_id) t ON t.import_id = s.id"
 
         base_sql = f"""
             SELECT s.*, p.product_name, p.product_code as db_prod_code, p.unit as p_unit{extra_col}
             FROM {table_name} s
             LEFT JOIN products p ON s.product_id = p.product_id
+            {extra_join}
         """
         params = {}
         if status_filter != 'ALL':
@@ -788,6 +791,7 @@ def save_triangular_trade(data, target_id=None):
             s.commit()
         get_all_triangular_trades.clear()
         get_triangular_trades.clear()
+        get_schedule_data.clear()   # 장부의 '삼각' 표시(tri_cnt) 갱신
         return True, msg
     except Exception as e:
         rollback_session()
@@ -800,6 +804,7 @@ def delete_triangular_trade(tid):
             s.commit()
         get_all_triangular_trades.clear()
         get_triangular_trades.clear()
+        get_schedule_data.clear()
         return True, "삭제 완료"
     except Exception as e:
         rollback_session()
@@ -866,20 +871,66 @@ def find_col_loose(columns, keywords):
                 return c
     return None
 
-def calc_remaining_qty(row):
-    """통관하고 남은 잔여 수량 = 오픈수량 - 통관수량 합계 (장부의 '잔량'과 같은 계산)"""
+def _remaining_qty(quantity, clearance_info):
     cleared = 0.0
-    for c in parse_json_field(row.get('clearance_info')):
+    for c in parse_json_field(clearance_info):
         try: cleared += float(c.get('qty') or 0)
-        except (TypeError, ValueError): pass
-    try: base = float(row.get('quantity') or 0)
+        except (TypeError, ValueError, AttributeError): pass
+    try: base = float(quantity or 0)
     except (TypeError, ValueError): base = 0.0
     return base - cleared
+
+def calc_remaining_qty(row):
+    """통관하고 남은 잔여 수량 = 오픈수량 - 통관수량 합계 (장부의 '잔량'과 같은 계산)"""
+    return _remaining_qty(row.get('quantity'), row.get('clearance_info'))
+
+def calc_remaining_series(df):
+    """DataFrame 전체의 통관잔량 (행마다 Series를 만들지 않는 빠른 버전)"""
+    if df.empty: return pd.Series([], dtype=float, index=df.index)
+    ci = df['clearance_info'] if 'clearance_info' in df.columns else [None] * len(df)
+    return pd.Series([_remaining_qty(q, c) for q, c in zip(df['quantity'], ci)], index=df.index)
+
+def keyword_mask(df, kw, skip_cols=('clearance_info', 'declaration_info')):
+    """모든 컬럼(JSON 제외)에서 키워드 포함 여부. 컬럼 단위로 벡터 처리하며 특수문자도 그대로 검색한다."""
+    kw = str(kw or '').strip()
+    mask = pd.Series(False, index=df.index)
+    if not kw: return ~mask
+    for c in df.columns:
+        if c in skip_cols: continue
+        mask |= df[c].astype(str).str.contains(kw, case=False, regex=False, na=False)
+    return mask
+
+def progress_candidate_mask(df, today):
+    """progress_kind의 '대상 여부' 판정을 DataFrame 단위로 벡터 처리 (행마다 날짜 변환하던 것을 대체)"""
+    if df.empty: return pd.Series([], dtype=bool, index=df.index)
+    no_arrival = pd.to_datetime(df['arrival_date'], errors='coerce').isna() if 'arrival_date' in df.columns else pd.Series(True, index=df.index)
+    eta = pd.to_datetime(df['expected_date'], errors='coerce')
+    tbd = df['eta_tbd'].fillna(False).astype(bool) if 'eta_tbd' in df.columns else pd.Series(False, index=df.index)
+    return (df['status'] == 'PENDING') & no_arrival & (tbd | (eta.notna() & (eta >= pd.Timestamp(today))))
 
 def _esc(v, default='-'):
     return _html.escape(str(v)) if pd.notna(v) and str(v).strip() else default
 
 STATUS_LABEL = {'PENDING': ('진행중', 'status-pending'), 'ARRIVED': ('입고완료', 'status-arrived'), 'CANCELED': ('취소', 'status-canceled')}
+
+def request_scroll_top():
+    """다음 렌더에서 화면을 맨 위로 올리도록 요청 (탭/상세 화면으로 이동한 뒤에도 이전 스크롤 위치가 남는 문제 방지)"""
+    st.session_state['_scroll_top'] = True
+
+def apply_scroll_top():
+    if not st.session_state.pop('_scroll_top', False): return
+    # 같은 출처의 iframe에서 부모 페이지의 스크롤 영역을 맨 위로 올린다. 화면이 다 그려진 뒤에도 한 번 더 시도.
+    components.html("""<script>/* %s */
+    const go = () => {
+        const d = window.parent.document;
+        ['[data-testid="stMain"]', 'section.main', '.main', '[data-testid="stAppViewContainer"]'].forEach(sel => {
+            const el = d.querySelector(sel);
+            if (el && el.scrollTo) el.scrollTo({top: 0, behavior: 'instant'});
+        });
+        window.parent.scrollTo(0, 0);
+    };
+    go(); setTimeout(go, 80); setTimeout(go, 300); setTimeout(go, 800);
+    </script>""" % time.time(), height=0)
 
 def _to_date(v):
     d = pd.to_datetime(v, errors='coerce')
@@ -917,33 +968,30 @@ def build_progress_rows(df, today):
 PROGRESS_CSS = """
 <style>
 .pb-sum { display:flex; flex-wrap:wrap; gap:8px; margin:4px 0 14px; }
-.pb-chip { padding:6px 12px; border-radius:8px; font-size:13px; background:rgba(135,142,149,.15); border:1px solid rgba(135,142,149,.25); }
-.pb-chip b { font-size:15px; margin-left:2px; }
+.pb-chip { padding:8px 14px; border-radius:8px; font-size:16px; background:rgba(135,142,149,.15); border:1px solid rgba(135,142,149,.25); }
+.pb-chip b { font-size:19px; margin-left:3px; }
 .pb-ship { background:rgba(250,176,5,.16) !important; border-color:rgba(250,176,5,.45) !important; }
 .pb-move { background:rgba(51,154,240,.16) !important; border-color:rgba(51,154,240,.45) !important; }
-.pb-dest { font-weight:700; font-size:15px; margin:18px 0 6px; }
-.pb-wrap { overflow-x:auto; -webkit-overflow-scrolling:touch; margin-bottom:12px; }
-table.pb { width:100%; border-collapse:collapse; font-size:13px; line-height:1.4; }
-table.pb th { text-align:center; padding:9px 10px; font-weight:700; white-space:nowrap;
+.pb-dest { font-weight:700; font-size:19px; margin:20px 0 8px; }
+.pb-wrap { overflow-x:auto; -webkit-overflow-scrolling:touch; margin-bottom:14px; }
+table.pb { width:100%; border-collapse:collapse; font-size:17px; line-height:1.45; }
+table.pb th { text-align:center; padding:11px 12px; font-weight:700; white-space:nowrap; font-size:16px;
               background:rgba(135,142,149,.18); border:1px solid rgba(135,142,149,.35); }
-table.pb td { padding:7px 10px; border:1px solid rgba(135,142,149,.3); vertical-align:middle; text-align:center; }
-table.pb td.prod { font-weight:700; text-align:left; background:rgba(135,142,149,.08); }
+table.pb th.pb-h { min-width:110px; }
+table.pb td { padding:10px 12px; border:1px solid rgba(135,142,149,.3); vertical-align:middle; text-align:center; }
+table.pb td.prod { font-weight:700; text-align:left; font-size:18px; background:rgba(135,142,149,.08); }
 table.pb td.sz { white-space:nowrap; background:rgba(135,142,149,.08); }
-table.pb td.pr { text-align:right; white-space:nowrap; font-variant-numeric:tabular-nums; background:rgba(135,142,149,.08); }
-table.pb td.pb-d { min-width:104px; white-space:nowrap; font-size:12.5px; border-bottom:1px dotted rgba(135,142,149,.4); }
-table.pb td.pb-q { font-weight:700; font-variant-numeric:tabular-nums; white-space:nowrap; }
-table.pb td.pb-e { background:transparent; }
+table.pb td.pb-q { font-weight:700; font-size:18px; font-variant-numeric:tabular-nums; white-space:nowrap; }
 td.pb-ship { background:rgba(250,176,5,.16); } td.pb-move { background:rgba(51,154,240,.16); }
-.pb-dd { display:inline-block; margin-left:5px; padding:1px 6px; border-radius:999px; font-size:11px; font-weight:700; background:rgba(135,142,149,.2); }
+.pb-dd { display:inline-block; margin-left:6px; padding:1px 8px; border-radius:999px; font-size:13px; font-weight:700; background:rgba(135,142,149,.2); }
 .pb-dd.soon { background:rgba(250,176,5,.3); color:#e67700; }
 .pb-dd.urgent { background:rgba(240,62,62,.2); color:#e03131; }
-.pb-card { border:1px solid rgba(135,142,149,.3); border-radius:10px; margin:0 0 8px; padding:10px 12px; }
-.pb-card .t { display:flex; justify-content:space-between; align-items:baseline; flex-wrap:wrap; gap:2px 8px; font-size:14px; margin-bottom:8px; }
-.pb-card .t .p { font-size:12.5px; opacity:.8; }
-.pb-chips { display:flex; flex-wrap:wrap; gap:6px; }
-.pb-ch { padding:6px 10px; border-radius:8px; border:1px solid rgba(135,142,149,.25); font-size:12.5px; min-width:92px; }
+.pb-card { border:1px solid rgba(135,142,149,.3); border-radius:10px; margin:0 0 10px; padding:12px 14px; }
+.pb-card .t { display:flex; justify-content:space-between; align-items:baseline; flex-wrap:wrap; gap:2px 8px; font-size:17px; margin-bottom:8px; }
+.pb-chips { display:flex; flex-wrap:wrap; gap:8px; }
+.pb-ch { padding:8px 12px; border-radius:8px; border:1px solid rgba(135,142,149,.25); font-size:15px; min-width:104px; }
 .pb-ch.pb-ship { background:rgba(250,176,5,.16); } .pb-ch.pb-move { background:rgba(51,154,240,.16); }
-.pb-ch .q { font-weight:700; margin-top:2px; font-size:13px; }
+.pb-ch .q { font-weight:700; margin-top:3px; font-size:17px; }
 </style>
 """
 
@@ -957,44 +1005,44 @@ def _pb_qty(r):
     return f"{r['qty']:,.0f}" + (f" {_html.escape(str(r['unit']).strip())}" if pd.notna(r['unit']) and str(r['unit']).strip() else "")
 
 def _pb_groups(rows):
-    """품명+사이즈+단가가 같은 입항 건끼리 묶는다. rows는 ETA 순(ETA 미정은 마지막)으로 정렬되어 있어야 한다.
+    """품명+사이즈가 같은 입항 건끼리 묶는다. rows는 ETA 순(ETA 미정은 마지막)으로 정렬되어 있어야 한다.
     묶음 순서는 가장 이른 입항일 순."""
     groups = {}
     for r in rows:
-        groups.setdefault((str(r['product'] or '').strip(), str(r['size'] or '').strip(), r['price']), []).append(r)
+        groups.setdefault((str(r['product'] or '').strip(), str(r['size'] or '').strip()), []).append(r)
     return list(groups.items())
 
 def _pb_date_label(r):
     return 'ETA 미정' if r['tbd'] else r['eta'].strftime('%y/%m/%d')
 
 def progress_table_html(rows, today):
-    """품명 | 사이즈 | 단가 | 입항일(가로 나열) 형태. 각 입항일 바로 아래 줄에 해당 수량을 표시한다."""
-    groups = _pb_groups(rows)
-    ncol = max(len(g) for _, g in groups)
-    out = ("<div class='pb-wrap'><table class='pb'><thead><tr><th>품명</th><th>사이즈</th><th>단가(USD)</th>"
-           f"<th colspan='{ncol}'>입항일</th></tr></thead><tbody>")
-    for (name, size, price), grp in groups:
-        date_cells = qty_cells = ""
-        for r in grp:
-            cls = 'pb-ship' if r['kind'] == '선적예정' else 'pb-move'
-            date_cells += f"<td class='pb-d {cls}'><b>{_pb_date_label(r)}</b>{_pb_dday(r, today)}</td>"
-            qty_cells += f"<td class='pb-q {cls}'>{_pb_qty(r)}</td>"
-        for _ in range(ncol - len(grp)):
-            date_cells += "<td class='pb-d pb-e'></td>"
-            qty_cells += "<td class='pb-q pb-e'></td>"
-        pr = f"${price:,.2f}" if price else "-"
-        out += (f"<tr><td rowspan='2' class='prod'>{_esc(name)}</td><td rowspan='2' class='sz'>{_esc(size)}</td>"
-                f"<td rowspan='2' class='pr'>{pr}</td>{date_cells}</tr><tr>{qty_cells}</tr>")
+    """입항일을 맨 위 헤더 행에 한 번만 쓰고, 품목별로는 해당 입항일 칸에 수량만 채운다(입항일 겹침 통합)."""
+    dates = sorted({r['eta'] for r in rows if not r['tbd'] and r['eta']})
+    has_tbd = any(r['tbd'] for r in rows)
+    head = "".join(f"<th class='pb-h'>{d.strftime('%y/%m/%d')}{_pb_dday({'tbd': False, 'eta': d}, today)}</th>" for d in dates)
+    if has_tbd: head += "<th class='pb-h'>ETA 미정</th>"
+    out = f"<div class='pb-wrap'><table class='pb'><thead><tr><th>품명</th><th>사이즈</th>{head}</tr></thead><tbody>"
+    for (name, size), grp in _pb_groups(rows):
+        cells = ""
+        for key in dates + ([None] if has_tbd else []):
+            hit = [r for r in grp if (r['tbd'] if key is None else (not r['tbd'] and r['eta'] == key))]
+            if not hit:
+                cells += "<td class='pb-q'></td>"
+                continue
+            kinds = {r['kind'] for r in hit}
+            cls = ('pb-ship' if '선적예정' in kinds else 'pb-move') if len(kinds) == 1 else ''
+            unit = next((str(r['unit']).strip() for r in hit if pd.notna(r['unit']) and str(r['unit']).strip()), '')
+            cells += f"<td class='pb-q {cls}'>{sum(r['qty'] for r in hit):,.0f}{(' ' + _html.escape(unit)) if unit else ''}</td>"
+        out += f"<tr><td class='prod'>{_esc(name)}</td><td class='sz'>{_esc(size)}</td>{cells}</tr>"
     return out + "</tbody></table></div>"
 
 def progress_cards_html(rows, today):
     out = ""
-    for (name, size, price), grp in _pb_groups(rows):
-        pr = f"${price:,.2f}" if price else "-"
+    for (name, size), grp in _pb_groups(rows):
         chips = "".join(f"<div class='pb-ch {'pb-ship' if r['kind'] == '선적예정' else 'pb-move'}'>"
                         f"<div><b>{_pb_date_label(r)}</b>{_pb_dday(r, today)}</div><div class='q'>{_pb_qty(r)}</div></div>" for r in grp)
-        out += (f"<div class='pb-card'><div class='t'><b>{_esc(name)} <span style='font-weight:400'>{_esc(size, '')}</span></b>"
-                f"<span class='p'>단가 {pr}</span></div><div class='pb-chips'>{chips}</div></div>")
+        out += (f"<div class='pb-card'><div class='t'><b>{_esc(name)} <span style='font-weight:400'>{_esc(size, '')}</span></b></div>"
+                f"<div class='pb-chips'>{chips}</div></div>")
     return out
 
 def render_progress_board(rows, today, mobile):
@@ -1423,6 +1471,7 @@ if 'nav_goto' in st.session_state:
     if _goto in MENU_OPTIONS:
         st.session_state['active_tab'] = _goto
         st.session_state['nav_pills'] = _goto
+        request_scroll_top()
 if st.session_state['active_tab'] not in MENU_OPTIONS:
     st.session_state['active_tab'] = MENU_OPTIONS[0]
 if st.session_state.get('nav_pills') not in MENU_OPTIONS:   # 최초 진입 또는 선택 해제(None) 시 현재 탭으로 복원
@@ -1442,6 +1491,8 @@ st.pills(
     on_change=on_tab_change,
 )
 
+apply_scroll_top()
+
 # 실제 뷰는 논리적 상태(active_tab)를 따름
 selected_tab = st.session_state['active_tab']
 
@@ -1453,7 +1504,7 @@ if selected_tab == MENU_OPTIONS[0]:
 
     df = get_schedule_data('import_schedules', 'ALL')
     today = get_kst_today()
-    cand = df[df.apply(lambda r: progress_kind(r, today) is not None, axis=1)] if not df.empty else df
+    cand = df[progress_candidate_mask(df, today)] if not df.empty else df
 
     if cand.empty:
         st.info("선적예정 또는 운송중인 수입 건이 없습니다.")
@@ -1509,6 +1560,7 @@ elif selected_tab == MENU_OPTIONS[1]:
                 st.session_state['clearance_list'] = parse_json_field(r.get('clearance_info'))
                 st.session_state['declaration_list'] = parse_json_field(r.get('declaration_info'))
                 st.session_state['m_show_form'] = True
+                request_scroll_top()
                 st.session_state['nav_goto'] = MENU_OPTIONS[4]
                 st.rerun()
             render_ledger_cards(df_ledger, "ledger_m_shown", _open_from_ledger)
@@ -1525,15 +1577,16 @@ elif selected_tab == MENU_OPTIONS[1]:
             ('etd', 'ETD', 'date'), ('expected_date', 'ETA', 'date'), ('arrival_date', '입고일', 'date'),
         ]
         df_ledger = df_ledger.assign(status_kr=df_ledger['status'].map({k: v[0] for k, v in STATUS_LABEL.items()}).fillna(df_ledger['status']))
-        df_ledger = df_ledger.assign(remain_qty=df_ledger.apply(calc_remaining_qty, axis=1))
+        df_ledger = df_ledger.assign(remain_qty=calc_remaining_series(df_ledger))
         ledger_view = [v for v in LEDGER_VIEW if v[0] in df_ledger.columns]
         ledger_cfg = {c: (st.column_config.TextColumn(lbl) if fmt == 'text'
                           else st.column_config.DateColumn(lbl, format="YYYY-MM-DD") if fmt == 'date'
                           else st.column_config.NumberColumn(lbl, format=fmt))
                       for c, lbl, fmt in ledger_view}
 
+        # 화면에 보이는 컬럼만 브라우저로 전송 (JSON 등 무거운 컬럼 제외). 행 순서는 df_ledger와 동일해 선택 인덱스가 그대로 맞는다.
         event = st.dataframe(
-            df_ledger,
+            df_ledger[[c for c, _, _ in ledger_view]],
             column_order=[c for c, _, _ in ledger_view],
             column_config=ledger_cfg,
             use_container_width=True,
@@ -1629,8 +1682,7 @@ elif selected_tab == MENU_OPTIONS[3]:
             search_tri = st.text_input("🔍 검색 (CK, 품명, 수입자 등)", key="tri_overview_search")
             view_df = all_tri_df
             if search_tri:
-                mask = view_df.apply(lambda x: x.astype(str).str.contains(search_tri, case=False).any(), axis=1)
-                view_df = view_df[mask]
+                view_df = view_df[keyword_mask(view_df, search_tri)]
             st.dataframe(view_df, use_container_width=True, hide_index=True)
 
     col_sel, col_detail = st.columns([1, 2])
@@ -1642,9 +1694,9 @@ elif selected_tab == MENU_OPTIONS[3]:
             st.warning("등록된 수입 건이 없습니다.")
             selected_imp_id = None
         else:
-            imp_df['label'] = imp_df.apply(lambda x: f"[{x['ck_code'] or 'NO-CK'}] {x['product_name']}", axis=1)
+            imp_labels = {i: f"[{ck or 'NO-CK'}] {pn}" for i, ck, pn in zip(imp_df['id'], imp_df['ck_code'], imp_df['product_name'])}
             selected_imp_id = st.selectbox(
-                "수입 건 목록", imp_df['id'], format_func=lambda x: imp_df[imp_df['id']==x]['label'].values[0],
+                "수입 건 목록", list(imp_labels), format_func=imp_labels.get,
                 key="tri_selected_imp_id", on_change=lambda: st.session_state.update({'tri_edit_id': 'NEW'})
             )
 
@@ -1799,8 +1851,7 @@ elif selected_tab == MENU_OPTIONS[4]:
 
                 search_txt = st.text_input("🔍 키워드 검색 (CK, 품명 등)", key="list_search")
                 if not df_list.empty and search_txt:
-                    mask = df_list.apply(lambda x: x.astype(str).str.contains(search_txt, case=False).any(), axis=1)
-                    df_list = df_list[mask]
+                    df_list = df_list[keyword_mask(df_list, search_txt)]
             
                 if st.button("➕ 신규 등록 (빈 양식)", type="primary", use_container_width=True):
                     st.session_state['edit_mode'] = 'new'
@@ -1808,11 +1859,16 @@ elif selected_tab == MENU_OPTIONS[4]:
                     st.session_state['clearance_list'] = []
                     st.session_state['declaration_list'] = []
                     st.session_state['m_show_form'] = True
+                    request_scroll_top()
                     st.rerun()
 
                 st.markdown("---")
                 if not df_list.empty:
-                    for idx, row in df_list.iterrows():
+                    # 건마다 위젯 4~5개가 생기므로 한 번에 일부만 그린다 (전체를 그리면 rerun마다 수백 개 위젯 생성)
+                    LIST_PAGE = 30
+                    list_shown = st.session_state.get('list_shown', LIST_PAGE)
+                    st.caption(f"총 {len(df_list)}건 중 {min(list_shown, len(df_list))}건 표시 (검색/필터로 좁힐 수 있습니다)")
+                    for idx, row in df_list.head(list_shown).iterrows():
                         st_icon = "🟢" if row['status'] == 'ARRIVED' else ("🟠" if row['status'] == 'PENDING' else "🔴")
                         label = f"{st_icon} **[{row['ck_code'] or 'NO-CK'}]** {row['product_name']}"
                         sub = f"{row['supplier'] or '-'} | ETA: {row['expected_date']}"
@@ -1825,7 +1881,12 @@ elif selected_tab == MENU_OPTIONS[4]:
                                 st.session_state['clearance_list'] = parse_json_field(row.get('clearance_info'))
                                 st.session_state['declaration_list'] = parse_json_field(row.get('declaration_info'))
                                 st.session_state['m_show_form'] = True
+                                request_scroll_top()
                                 st.rerun()
+                    if list_shown < len(df_list):
+                        if st.button(f"더 보기 (+{LIST_PAGE})", key="list_more", use_container_width=True):
+                            st.session_state['list_shown'] = list_shown + LIST_PAGE
+                            st.rerun()
                 else: st.info("데이터가 없습니다.")
         
             with sub_t2:
@@ -1890,6 +1951,7 @@ elif selected_tab == MENU_OPTIONS[4]:
         
             if IS_MOBILE and st.button("← 목록으로", key="m_back_to_list", use_container_width=True):
                 st.session_state['m_show_form'] = False
+                request_scroll_top()
                 st.rerun()
 
             title_prefix = "수정" if edit_mode == 'edit' else "신규 등록"
@@ -2147,6 +2209,7 @@ elif selected_tab == MENU_OPTIONS[4]:
                             if succ:
                                 st.success(msg)
                                 st.session_state['m_show_form'] = False
+                                request_scroll_top()
                                 time.sleep(1)
                                 st.rerun()
                             else: st.error(f"저장 실패: {msg}")
@@ -2158,6 +2221,7 @@ elif selected_tab == MENU_OPTIONS[4]:
                                 st.session_state['edit_mode'] = 'new'
                                 st.session_state['selected_data'] = None
                                 st.session_state['m_show_form'] = False
+                                request_scroll_top()
                                 st.rerun()
 
 # --- TAB 6: 품목 관리 ---
@@ -2253,8 +2317,7 @@ elif selected_tab == MENU_OPTIONS[5]:
             prod_search = st.text_input("🔍 품목명/코드/원산지 검색", key="prod_mgmt_search")
             view_prods = curr_prods
             if prod_search:
-                mask = view_prods.apply(lambda x: x.astype(str).str.contains(prod_search, case=False).any(), axis=1)
-                view_prods = view_prods[mask]
+                view_prods = view_prods[keyword_mask(view_prods, prod_search)]
             st.caption(f"총 {len(curr_prods)}개 품목 중 {len(view_prods)}개 표시")
             st.dataframe(view_prods, use_container_width=True, hide_index=True)
         else: st.info("등록된 품목이 없습니다.")
