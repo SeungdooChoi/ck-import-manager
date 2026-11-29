@@ -233,6 +233,15 @@ try:
                 );
             """))
 
+            # 변경 이력 (누가 · 언제 · 무엇을 · 어떻게 바꿨는지, 일별 조회용)
+            s.execute(text("""
+                CREATE TABLE IF NOT EXISTS audit_log (
+                    id SERIAL PRIMARY KEY, ts TIMESTAMPTZ DEFAULT NOW(), log_date DATE, user_id TEXT, user_name TEXT,
+                    area TEXT, action TEXT, target TEXT, table_name TEXT, record_id INTEGER, changes JSONB, note TEXT
+                );
+            """))
+            s.execute(text("CREATE INDEX IF NOT EXISTS idx_audit_log_date ON audit_log (log_date);"))
+
             # 4. 로그인/접근권한 (재고장 앱과 users 테이블을 공유) — 재고장의 session_token과
             # 충돌하지 않도록 이 앱 전용 세션 컬럼(import_session_token 등)을 별도로 둔다.
             try:
@@ -278,6 +287,81 @@ def rollback_session():
     try:
         with conn.session as s: s.rollback()
     except Exception: pass
+
+# ==========================================
+# 변경 이력 기록 (audit_log)
+# ==========================================
+AUDIT_AREAS = {'import_schedules': '수입장부', 'export_schedules': '수출', 'triangular_trades': '삼각무역', 'bank_limits': '은행 한도',
+               'bank_fees': '은행 수수료', 'haitai_settlement': '해태 정산 장부', 'products': '품목', 'product_code_map': '품목코드 조합표'}
+FIELD_KR = {
+    'ck_code': 'CK 관리번호', 'global_code': '글로벌 번호', 'doojin_code': '두진 번호', 'agency': '대행사', 'agency_contract': '대행 계약서',
+    'supplier': '수출자/바이어', 'origin': '원산지', 'size': '사이즈', 'packing': 'Packing', 'product_id': '품목ID', 'quantity': '오픈수량',
+    'open_qty': '오픈수량', 'doc_qty': '서류수량', 'box_qty': '박스수량', 'unit': '수량단위', 'unit2': '단가단위', 'unit_price': '단가',
+    'currency': '통화', 'open_amount': '오픈금액', 'doc_amount': '서류금액', 'tt_check': 'T/T', 'bank': '은행', 'usance': 'Usance',
+    'at_sight': 'At Sight', 'open_date': '개설일', 'lc_no': 'L/C No.', 'invoice_no': 'Invoice No.', 'bl_no': 'B/L No.', 'lg_no': 'L/G',
+    'insurance': '보험', 'customs_broker_date': '관세사 전달일', 'etd': 'ETD', 'expected_date': 'ETA', 'eta': 'ETA', 'eta_tbd': 'ETA 미정',
+    'arrival_date': '실 입고일', 'actual_in_qty': '실 입고수량', 'warehouse': '창고', 'destination': '착지', 'arrival_exchange_rate': '도착일 환율',
+    'doc_acceptance': '서류 인수일', 'acceptance_rate': '인수수수료율', 'maturity_date': '만기일', 'ext_maturity_date': '연장 만기일',
+    'acceptance_fee': '인수수수료', 'discount_fee': '인수할인료', 'payment_date': '결제일', 'payment_amount': '결제금액', 'exchange_rate': '환율',
+    'balance': '잔액', 'avg_exchange_rate': '평균환율', 'clearance_info': '통관 정보', 'declaration_info': '수입신고 정보',
+    'trade_terms': '거래조건', 'freight': '운임', 'status': '상태', 'note': '비고', 'payments': '결제 정보', 'importer': '수입자',
+    'product_name': '품명', 'company': '업체', 'bank_key': '은행키', 'label': '표시명', 'kind': '구분', 'limit_amt': '총한도',
+    'open_fee': '개설수수료(%)', 'discount_txt': '인수할인료(%)', 'discount_eff': '인수할인료(%)≒', 'accept_fee': '인수수수료(%)',
+    'interest': '유산스이자', 'refund_note': '선결제 환출', 'transport_status': '운송현황', 'remaining_qty': '잔량', 'no_stock_sync': '재고연동 제외'}
+
+def _audit_user():
+    u = st.session_state.get('import_user') or {}
+    return (str(u.get('user_id')) if u.get('user_id') is not None else None), str(u.get('name') or '')
+
+def _aval(v):
+    """변경 비교/표시용 문자열 (None·빈칸·NaN은 '', 숫자는 깔끔하게, JSON은 정렬해서 비교)"""
+    if v is None: return ''
+    if isinstance(v, bool): return '예' if v else '아니오'
+    if isinstance(v, (list, dict)): return json.dumps(v, ensure_ascii=False, sort_keys=True)
+    if isinstance(v, (int, float, np.generic)):
+        f = float(v)
+        if pd.isna(f): return ''
+        return str(int(f)) if f == int(f) else f"{f:.6f}".rstrip('0').rstrip('.')
+    t = str(v).strip()
+    if t.lower() in ('nan', 'none', 'nat'): return ''
+    if t[:1] in ('[', '{'):
+        try: return json.dumps(json.loads(t), ensure_ascii=False, sort_keys=True)
+        except Exception: return t
+    return t
+
+def audit_diff(old, new, cols):
+    ch = {}
+    for c in cols:
+        o, n = _aval(old.get(c)), _aval(new.get(c))
+        if o == n or (o in ('', '0') and n in ('', '0')): continue
+        ch[c] = [o[:300], n[:300]]
+    return ch
+
+def audit_label(row):
+    code = next((str(row.get(k)).strip() for k in ('ck_code', 'global_code', 'doojin_code') if _aval(row.get(k))), '')
+    parts = [code, _aval(row.get('supplier')) or _aval(row.get('importer')), _aval(row.get('size'))]
+    return ' / '.join(x for x in parts if x) or '-'
+
+def audit_write(s, action, table, record_id, target, changes=None, note=None):
+    """이미 열려 있는 세션(s)에 이력을 남긴다. savepoint 안에서 실행해서, 기록이 실패해도 원래 저장에는 영향을 주지 않는다."""
+    try:
+        uid, uname = _audit_user()
+        with s.begin_nested():
+            s.execute(text("""INSERT INTO audit_log (log_date, user_id, user_name, area, action, target, table_name, record_id, changes, note)
+                              VALUES (:d, :uid, :un, :area, :act, :tg, :tb, :rid, CAST(:ch AS JSONB), :note)"""),
+                      dict(d=get_kst_today(), uid=uid, un=uname, area=AUDIT_AREAS.get(table, table), act=action, tg=target, tb=table,
+                           rid=record_id, ch=json.dumps(changes or {}, ensure_ascii=False), note=note))
+    except Exception:
+        pass
+
+def audit_note(table, action, target, note=None, changes=None):
+    """세션을 새로 열어 단독으로 이력을 남긴다 (품목 등록 등 단순한 건용)."""
+    try:
+        with conn.session as s:
+            audit_write(s, action, table, None, target, changes, note)
+            s.commit()
+    except Exception:
+        pass
 
 # --- 로그인 (재고장 앱과 users 테이블 공유, import_access 컬럼으로 접근 허용 여부만 구분) ---
 def check_import_login(input_id, input_name):
@@ -341,6 +425,7 @@ def register_new_product(code, name, cat, unit):
                 INSERT INTO products (product_code, product_name, category, unit, is_active)
                 VALUES (:code, :name, :cat, :unit, TRUE)
             """), {"code": code, "name": name, "cat": cat, "unit": unit})
+            audit_write(s, '등록', 'products', None, f"{code} {name}", None, f"카테고리 {cat} · 단위 {unit}")
             s.commit()
         get_products_df.clear()
         return True, "품목 등록 완료"
@@ -454,6 +539,7 @@ def replace_code_map(rows):
             for r in rows:
                 s.execute(text("""INSERT INTO product_code_map (supplier, product_name, origin, size, packing, product_code)
                                   VALUES (:supplier, :name, :origin, :size, :packing, :code)"""), r)
+            audit_write(s, '업로드', 'product_code_map', None, '품목코드 조합표 전체 교체', None, f"{len(rows)}건")
             s.commit()
         get_code_map_df.clear()
         return True, None
@@ -521,6 +607,7 @@ def register_product_variant(name, origin, size, category=None, unit=None):
                 VALUES (:code, :name, :origin, :size, :cat, :unit, TRUE)
             """), {"code": code, "name": name, "origin": origin or None, "size": size or None,
                    "cat": category or '미분류', "unit": unit or 'EA'})
+            audit_write(s, '등록', 'products', None, f"{code} {name}", None, f"임시 품목 자동 생성 · 원산지 {origin or '-'} · 사이즈 {size or '-'}")
             s.commit()
         get_products_df.clear()
         return True, code, None
@@ -719,14 +806,21 @@ def save_schedule(data, sid=None, table_name='import_schedules'):
 
             target_id = None
             if sid_int is not None:
+                sel_cols = list(dict.fromkeys(use_cols + ['ck_code', 'global_code', 'doojin_code', 'supplier', 'size']))
+                old_row = s.execute(text(f"SELECT {', '.join(sel_cols)} FROM {table_name} WHERE id = :id"), {"id": sid_int}).mappings().fetchone()
                 set_clause = ", ".join([f"{c} = CAST(:{c} AS JSONB)" if c in json_cols else f"{c} = :{c}" for c in use_cols])
                 s.execute(text(f"UPDATE {table_name} SET {set_clause} WHERE id = :id"), {**params, "id": sid_int})
                 target_id = sid_int
+                if old_row is not None:
+                    ch = audit_diff(dict(old_row), params, use_cols)
+                    if ch: audit_write(s, '수정', table_name, target_id, audit_label(dict(old_row)), ch)
             else:
                 col_str = ", ".join(use_cols)
                 val_str = ", ".join([f"CAST(:{c} AS JSONB)" if c in json_cols else f":{c}" for c in use_cols])
                 res = s.execute(text(f"INSERT INTO {table_name} ({col_str}) VALUES ({val_str}) RETURNING id"), params)
                 target_id = res.fetchone()[0]
+                keyf = [k for k in ('supplier', 'origin', 'size', 'quantity', 'unit_price', 'open_amount', 'expected_date', 'invoice_no') if k in params and _aval(params[k]) not in ('', '0')]
+                audit_write(s, '등록', table_name, target_id, audit_label(data), {k: ['', _aval(params[k])] for k in keyf})
             s.commit()
 
         st.session_state['_last_saved_id'] = target_id
@@ -754,7 +848,10 @@ def save_schedule(data, sid=None, table_name='import_schedules'):
 def delete_schedule(sid, table_name='import_schedules'):
     try:
         with conn.session as s:
+            old = s.execute(text(f"SELECT ck_code, global_code, doojin_code, supplier, size, quantity, open_amount FROM {table_name} WHERE id = :sid"), {"sid": sid}).mappings().fetchone()
             s.execute(text(f"DELETE FROM {table_name} WHERE id = :sid"), {"sid": sid})
+            if old is not None:
+                audit_write(s, '삭제', table_name, sid, audit_label(dict(old)), {k: [_aval(old[k]), ''] for k in ('quantity', 'open_amount') if _aval(old[k]) not in ('', '0')})
             s.commit()
         get_schedule_data.clear()
         return True, "삭제 완료"
@@ -838,17 +935,23 @@ def save_triangular_trade(data, target_id=None):
 
             if target_id:
                 # Update
+                old_row = s.execute(text(f"SELECT {', '.join(cols)} FROM triangular_trades WHERE id = :id"), {"id": target_id}).mappings().fetchone()
                 set_clause = ", ".join([f"{c} = CAST(:{c} AS JSONB)" if c == 'payments' else f"{c} = :{c}" for c in cols])
                 sql = f"UPDATE triangular_trades SET {set_clause} WHERE id = :id"
                 params['id'] = target_id
                 s.execute(text(sql), params)
                 msg = "수정 완료"
+                if old_row is not None:
+                    ch = audit_diff(dict(old_row), params, [c for c in cols if c not in ('payment_date', 'payment_amount', 'exchange_rate')])
+                    if ch: audit_write(s, '수정', 'triangular_trades', target_id, audit_label(dict(old_row)), ch)
             else:
                 # Insert
                 col_str = ", ".join(cols)
                 val_str = ", ".join([f"CAST(:{c} AS JSONB)" if c == 'payments' else f":{c}" for c in cols])
-                s.execute(text(f"INSERT INTO triangular_trades ({col_str}) VALUES ({val_str})"), params)
+                new_id = s.execute(text(f"INSERT INTO triangular_trades ({col_str}) VALUES ({val_str}) RETURNING id"), params).fetchone()[0]
                 msg = "등록 완료"
+                keyf = [k for k in ('importer', 'open_qty', 'open_amount', 'invoice_no', 'eta') if _aval(params.get(k)) not in ('', '0')]
+                audit_write(s, '등록', 'triangular_trades', new_id, audit_label(params), {k: ['', _aval(params[k])] for k in keyf})
                 
             s.commit()
         get_all_triangular_trades.clear()
@@ -862,7 +965,10 @@ def save_triangular_trade(data, target_id=None):
 def delete_triangular_trade(tid):
     try:
         with conn.session as s:
+            old = s.execute(text("SELECT ck_code, importer, open_amount FROM triangular_trades WHERE id = :id"), {"id": tid}).mappings().fetchone()
             s.execute(text("DELETE FROM triangular_trades WHERE id = :id"), {"id": tid})
+            if old is not None:
+                audit_write(s, '삭제', 'triangular_trades', tid, audit_label(dict(old)), {'open_amount': [_aval(old['open_amount']), '']} if _aval(old['open_amount']) not in ('', '0') else {})
             s.commit()
         get_all_triangular_trades.clear()
         get_triangular_trades.clear()
@@ -1387,11 +1493,22 @@ def get_bank_fees():
 def save_bank_table(table, df, cols):
     try:
         with conn.session as s:
+            rowtxt = lambda rec: ' | '.join(_aval(rec.get(c)) for c in cols)
+            before = [rowtxt(dict(r)) for r in s.execute(text(f"SELECT {', '.join(cols)} FROM {table} ORDER BY id")).mappings().fetchall()]
             s.execute(text(f"DELETE FROM {table}"))
+            after = []
             for rec in df[cols].to_dict('records'):
                 rec = {k: (None if pd.isna(v) else v) for k, v in rec.items()}
                 if not str(rec.get('bank_key') or '').strip(): continue
                 s.execute(text(f"INSERT INTO {table} ({', '.join(cols)}) VALUES ({', '.join(':' + c for c in cols)})"), rec)
+                after.append(rowtxt(rec))
+            added = [x for x in after if x not in before]
+            removed = [x for x in before if x not in after]
+            if added or removed:
+                head = ' | '.join(FIELD_KR.get(c, c) for c in cols)
+                audit_write(s, '설정 변경', table, None, f"{AUDIT_AREAS.get(table, table)} ({head})",
+                            {k: {'rows': v[:30]} for k, v in (('추가/변경 후', added), ('삭제/변경 전', removed)) if v},
+                            f"행 {len(before)} → {len(after)}")
             s.commit()
         get_bank_limits.clear(); get_bank_fees.clear()
         return True, None
@@ -1526,6 +1643,7 @@ def replace_haitai(rows, sections):
                      remit_date, trade_type, bank, note, extra, cont, grp_code, grp_ht)
                     VALUES (:sec_idx, :seq, :ck_code, :ht_code, :product_name, :origin, :qty, :etd, :eta, :amount, :received, :receivable, :unsent,
                             :balance, :remit_date, :trade_type, :bank, :note, :extra, :cont, :grp_code, :grp_ht)"""), r)
+            audit_write(s, '업로드', 'haitai_settlement', None, '해태 정산 장부 전체 교체', None, f"{len(sections)}개 구역 · {len(rows)}줄")
             s.commit()
         get_haitai_df.clear(); get_haitai_sections.clear()
         return True, None
@@ -2040,6 +2158,30 @@ def render_ledger_importer(kind):
                 with st.expander(f"안내 / 실패 {len(msgs)}건"):
                     for m in msgs: st.write(f"- {m}")
 
+@st.cache_data(ttl=30)
+def get_audit_log(d_from, d_to):
+    cols = ['ts', 'log_date', 'user_name', 'area', 'action', 'target', 'record_id', 'changes', 'note']
+    try:
+        with conn.session as s:
+            rows = s.execute(text(f"SELECT {', '.join(cols)} FROM audit_log WHERE log_date BETWEEN :a AND :b ORDER BY ts DESC LIMIT 20000"),
+                             {"a": d_from, "b": d_to}).fetchall()
+        return pd.DataFrame([tuple(r) for r in rows], columns=cols)
+    except Exception:
+        return pd.DataFrame(columns=cols)
+
+def audit_change_text(ch, note=None):
+    """변경 내용을 '필드: 이전 → 이후' 문장으로"""
+    parts = []
+    for k, v in (parse_json_field(ch) if not isinstance(ch, dict) else ch).items():
+        label = FIELD_KR.get(k, k)
+        if isinstance(v, list) and len(v) == 2 and all(isinstance(x, str) for x in v):
+            o, n = v
+            parts.append(f"{label}: {o or '(없음)'} → {n or '(삭제)'}" if o else f"{label}: {n}")
+        elif isinstance(v, dict) and 'rows' in v:
+            parts.append(f"{label}: " + ' ; '.join(v['rows']))
+    if note: parts.append(str(note))
+    return ' / '.join(parts)
+
 # --- 엑셀 파싱 함수 (복원) ---
 def parse_import_full_excel(df):
     """'수입' 탭(상세 장부) 구조의 엑셀/CSV 파일 파싱"""
@@ -2352,6 +2494,7 @@ MENU_OPTIONS = [
     "수입 등록/관리",
     "결제달력",
     "해태 정산",
+    "변경이력",
     "품목 관리"
 ]
 # 품목 관리는 관리자(최승두)에게만 보인다
@@ -3335,7 +3478,7 @@ elif selected_tab == MENU_OPTIONS[5]:
     st.caption("남은한도 = 총한도 − 사용중. 사용중은 수입장부에서 '결제일이 입력되지 않은 L/C'(Usance / At Sight 구분, 취소 건 제외)의 서류금액(없으면 오픈금액)이며, "
                "수입장부가 바뀌면 자동으로 다시 계산됩니다. 총한도와 수수료율은 '한도 · 수수료 설정'에 입력한 값입니다.")
     if summ.empty:
-        st.info("등록된 은행 한도가 없습니다. " + ("아래 '⚙️ 한도 · 수수료 설정'에서 은행별 총한도와 수수료율을 입력하세요." if IS_ADMIN else "관리자가 한도를 입력하면 표시됩니다."))
+        st.info("등록된 은행 한도가 없습니다. " + "아래 '⚙️ 한도 · 수수료 설정'에서 은행별 총한도와 수수료율을 입력하세요.")
     else:
         tot = summ.groupby(['company', 'kind']).agg(총한도=('총한도', 'sum'), 사용=('used', 'sum')).reset_index()
         tot = tot[tot['총한도'] > 0]
@@ -3356,8 +3499,8 @@ elif selected_tab == MENU_OPTIONS[5]:
             st.warning("⚠️ 한도를 초과한 은행이 있습니다: " + ", ".join(f"{r.company} {r.bank_key}({r.kind}) {r.남은한도:,.0f}" for r in over.itertuples()))
         if (summ['총한도'] <= 0).any():
             st.caption("총한도가 0인 행은 아직 한도가 입력되지 않은 은행입니다.")
-    if IS_ADMIN:
-        with st.expander("⚙️ 한도 · 수수료 설정 (관리자)", expanded=lim_df.empty):
+    if True:   # 로그인한 모든 담당자가 수정 가능
+        with st.expander("⚙️ 한도 · 수수료 설정", expanded=lim_df.empty):
             st.caption("은행키는 장부의 은행명을 통일하는 기준입니다(기업 / 국민 / 신한 / 우리 / 하나 / 수협 / 부산 / 농협송내 / 농협테크노). 같은 업체·은행·구분 행은 한도가 합산됩니다.")
             ed_lim = st.data_editor(lim_df.rename(columns={'limit_amt': 'limit_amt'}), num_rows="dynamic", use_container_width=True, key="bank_limit_editor", column_config={
                 'company': st.column_config.SelectboxColumn('업체', options=['CK', '글로벌', '두진'], required=True),
@@ -3500,8 +3643,59 @@ elif selected_tab == MENU_OPTIONS[6]:
             st.dataframe(app_only_ht, use_container_width=True, hide_index=True,
                          column_config={c: st.column_config.NumberColumn(c, format="%.2f") for c in ['앱 금액($)', '앱 결제($)']})
 
-# --- TAB 8: 품목 관리 (관리자 전용) ---
+# --- TAB 8: 변경이력 (일별) ---
 elif selected_tab == MENU_OPTIONS[7]:
+    st.markdown("### 🧾 변경 이력 (일별)")
+    st.caption("앱에서 등록 · 수정 · 삭제 · 업로드한 내용이 자동으로 기록됩니다. 누가, 언제, 무엇을 어떻게 바꿨는지(수정은 이전 → 이후 값)를 일별로 확인할 수 있습니다. "
+               "이 기능이 켜진 이후의 변경부터 기록됩니다.")
+    today_a = get_kst_today()
+    fa, fb = st.columns([2, 3])
+    rng = fa.date_input("기간", value=(today_a - timedelta(days=6), today_a), key="audit_range")
+    d_from, d_to = (rng[0], rng[-1]) if isinstance(rng, (tuple, list)) and len(rng) >= 1 else (rng, rng)
+    log = get_audit_log(d_from, d_to)
+    if log.empty:
+        st.info("해당 기간에 기록된 변경 내역이 없습니다.")
+    else:
+        log['시각'] = pd.to_datetime(log['ts'], utc=True).dt.tz_convert('Asia/Seoul').dt.strftime('%H:%M:%S')
+        log['변경 내용'] = [audit_change_text(c, n) for c, n in zip(log['changes'], log['note'])]
+        log['log_date'] = pd.to_datetime(log['log_date']).dt.date
+        f1, f2, f3 = st.columns(3)
+        sel_u = f1.multiselect("사용자", sorted(log['user_name'].fillna('').unique()), key="audit_users", placeholder="전체")
+        sel_a = f2.multiselect("영역", sorted(log['area'].fillna('').unique()), key="audit_areas", placeholder="전체")
+        sel_t = f3.multiselect("구분", sorted(log['action'].fillna('').unique()), key="audit_acts", placeholder="전체")
+        kw_a = st.text_input("🔍 검색 (관리번호, 필드, 값 등)", key="audit_kw")
+        v = log
+        if sel_u: v = v[v['user_name'].isin(sel_u)]
+        if sel_a: v = v[v['area'].isin(sel_a)]
+        if sel_t: v = v[v['action'].isin(sel_t)]
+        if str(kw_a or '').strip(): v = v[keyword_mask(v[['target', '변경 내용', 'user_name', 'area']], kw_a)]
+
+        # 일별 요약: 일자 × 사용자 건수
+        st.markdown("#### 📅 일별 요약")
+        piv = v.pivot_table(index='log_date', columns='user_name', values='action', aggfunc='count', fill_value=0)
+        piv['합계'] = piv.sum(axis=1)
+        piv = piv.sort_index(ascending=False)
+        piv.index = [d.strftime('%Y-%m-%d (%a)') for d in piv.index]
+        piv.index.name = '일자'
+        st.dataframe(piv, use_container_width=True)
+        st.caption(f"기간 합계 {len(v)}건")
+
+        out_cols = {'시각': '시각', 'user_name': '사용자', 'area': '영역', 'action': '구분', 'target': '대상', '변경 내용': '변경 내용'}
+        st.markdown("#### 🗂️ 일자별 상세")
+        for i, (d, part) in enumerate(sorted(v.groupby('log_date'), key=lambda x: x[0], reverse=True)):
+            with st.expander(f"{d.strftime('%Y-%m-%d')} — {len(part)}건 ({', '.join(sorted(part['user_name'].fillna('').unique()))})", expanded=(i == 0)):
+                st.dataframe(part[list(out_cols)].rename(columns=out_cols), use_container_width=True, hide_index=True,
+                             column_config={'변경 내용': st.column_config.TextColumn('변경 내용', width='large')})
+
+        _buf = io.BytesIO()
+        with pd.ExcelWriter(_buf, engine='openpyxl') as xw:
+            piv.reset_index().to_excel(xw, sheet_name='일별요약', index=False)
+            v.assign(일자=v['log_date'].astype(str))[['일자'] + list(out_cols)].rename(columns=out_cols).to_excel(xw, sheet_name='상세', index=False)
+        st.download_button("⬇️ 이력 엑셀 다운로드", _buf.getvalue(), file_name=f"변경이력_{d_from}_{d_to}.xlsx",
+                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+# --- TAB 9: 품목 관리 (관리자 전용) ---
+elif selected_tab == MENU_OPTIONS[8]:
     st.markdown("### 📦 시스템 품목 관리")
     st.caption("품목코드는 '품명' 단위가 아니라 **품명+원산지+사이즈** 조합 단위로 부여됩니다 (같은 품명도 원산지/사이즈가 다르면 코드가 다릅니다).")
     col_p1, col_p2 = st.columns([1, 2])
