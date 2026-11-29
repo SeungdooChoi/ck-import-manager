@@ -1628,13 +1628,88 @@ elif selected_tab == MENU_OPTIONS[1]:
 # --- TAB 3: 수출 (Export) - Editable ---
 elif selected_tab == MENU_OPTIONS[2]:
     st.markdown("### 📤 수출 장부 (직접 입력 가능)")
-    st.info("💡 엑셀처럼 셀을 " + ("탭하여" if IS_MOBILE else "더블클릭하여") + " 내용을 수정하세요. '수출자(수입자)' 칸은 바이어 정보를 입력하면 됩니다." + (" (모바일은 핵심 항목만 표시)" if IS_MOBILE else ""))
+    st.info("💡 엑셀처럼 셀을 " + ("탭하여" if IS_MOBILE else "더블클릭하여") + " 내용을 수정하세요. 신규 건은 [신규 수출 등록] 버튼으로 항목별 입력창에서 등록합니다. '수출자(수입자)' 칸은 바이어 정보를 입력하면 됩니다." + (" (모바일은 핵심 항목만 표시)" if IS_MOBILE else ""))
     
     df_export = get_schedule_data('export_schedules', 'ALL')
     
-    if st.button("➕ 빈 행 추가 (신규 수출 건)"):
-        save_schedule({'status': 'PENDING'}, None, 'export_schedules')
-        st.rerun()
+    if not st.session_state.get('export_new_open', False):
+        if st.button("➕ 신규 수출 등록", type="primary"):
+            st.session_state['export_new_open'] = True
+            st.rerun()
+    else:
+        with st.container(border=True):
+            st.subheader("📝 신규 수출 등록")
+            # 품목 선택은 폼 밖에 둬서 선택 즉시 원산지/사이즈 기본값이 바뀌게 한다
+            ex_p_df = get_products_df()
+            ex_labels = {None: '(미지정)'}
+            if not ex_p_df.empty:
+                for _, pr in ex_p_df.iterrows():
+                    ex_labels[pr['ID']] = " · ".join(str(x) for x in (pr['품목코드'], pr['품목명'], pr['원산지'] if pd.notna(pr['원산지']) else '-', pr['사이즈'] if pd.notna(pr['사이즈']) else '-'))
+            ex_pid = st.selectbox("품목 (코드 · 품명 · 원산지 · 사이즈, 입력하여 검색)", list(ex_labels), format_func=ex_labels.get, key="ex_new_pid")
+            ex_row = ex_p_df[ex_p_df['ID'] == ex_pid].iloc[0] if ex_pid is not None and not ex_p_df.empty else None
+            ex_origin_def = str(ex_row['원산지']) if ex_row is not None and pd.notna(ex_row['원산지']) else ''
+            ex_size_def = str(ex_row['사이즈']) if ex_row is not None and pd.notna(ex_row['사이즈']) else ''
+            ex_unit_def = str(ex_row['단위']) if ex_row is not None and pd.notna(ex_row['단위']) else ''
+
+            with st.form("export_new_form", clear_on_submit=False):
+                st.markdown("<div class='form-header'>기본 정보</div>", unsafe_allow_html=True)
+                c1, c2, c3 = st.columns(3)
+                x_ck = c1.text_input("CK 관리번호")
+                x_global = c2.text_input("글로벌 번호")
+                x_doojin = c3.text_input("두진 번호")
+                c1, c2, c3 = st.columns(3)
+                x_supplier = c1.text_input("바이어(수입자)")
+                x_origin = c2.text_input("원산지", value=ex_origin_def, key=f"ex_origin_{ex_pid}")
+                x_size = c3.text_input("사이즈", value=ex_size_def, key=f"ex_size_{ex_pid}")
+
+                st.markdown("<div class='form-header'>수량 및 금액</div>", unsafe_allow_html=True)
+                c1, c2, c3, c4 = st.columns(4)
+                x_packing = c1.text_input("Packing")
+                x_qty = c2.number_input("수량", value=0.0)
+                x_unit = c3.text_input("수량 단위", value=ex_unit_def, key=f"ex_unit_{ex_pid}", placeholder="CTN")
+                x_price = c4.number_input("단가 (USD)", value=0.0, step=0.01, format="%.2f")
+                c1, c2 = st.columns(2)
+                x_unit2 = c1.text_input("단가 단위", value="kg")
+                x_amount = c2.number_input("오픈 금액", value=0.0)
+
+                st.markdown("<div class='form-header'>결제 / 서류</div>", unsafe_allow_html=True)
+                c1, c2, c3 = st.columns(3)
+                x_tt = c1.text_input("T/T 여부")
+                x_bank = c2.text_input("은행")
+                x_lc = c3.text_input("L/C No.")
+                c1, c2 = st.columns(2)
+                x_inv = c1.text_input("Invoice No.")
+                x_bl = c2.text_input("B/L No.")
+
+                st.markdown("<div class='form-header'>일정 및 상태</div>", unsafe_allow_html=True)
+                c1, c2, c3 = st.columns(3)
+                x_etd = c1.date_input("ETD (출항)", value=None)
+                x_eta = c2.date_input("ETA (도착 예정일)", value=None)
+                x_status = c3.selectbox("상태", ["PENDING", "ARRIVED", "CANCELED"])
+                x_note = st.text_area("비고 / 메모", height=80)
+
+                sc1, sc2 = st.columns([4, 1])
+                submitted = sc1.form_submit_button("💾 수출 건 저장", type="primary", use_container_width=True)
+                cancelled = sc2.form_submit_button("취소", use_container_width=True)
+
+            if cancelled:
+                st.session_state['export_new_open'] = False
+                st.rerun()
+            if submitted:
+                ok, msg = save_schedule({
+                    'product_id': ex_pid, 'ck_code': x_ck, 'global_code': x_global, 'doojin_code': x_doojin,
+                    'supplier': x_supplier, 'origin': x_origin, 'size': x_size, 'packing': x_packing,
+                    'quantity': x_qty, 'open_qty': x_qty, 'unit': x_unit, 'unit_price': x_price, 'unit2': x_unit2,
+                    'open_amount': x_amount, 'tt_check': x_tt, 'bank': x_bank, 'lc_no': x_lc,
+                    'invoice_no': x_inv, 'bl_no': x_bl, 'etd': x_etd, 'expected_date': x_eta,
+                    'status': x_status, 'note': x_note,
+                }, None, 'export_schedules')
+                if ok:
+                    st.session_state['export_new_open'] = False
+                    st.toast("수출 건이 등록되었습니다.")
+                    st.rerun()
+                else:
+                    st.error(f"저장 실패: {msg}")
 
     if not df_export.empty:
         ui_cols = [
