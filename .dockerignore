@@ -1,0 +1,9 @@
+.git
+.gitignore
+.streamlit
+__pycache__
+참고파일
+참고파일_2611
+*.xlsx
+*.xls
+~$*

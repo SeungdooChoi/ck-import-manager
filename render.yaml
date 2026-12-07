@@ -1,0 +1,12 @@
+# Render Blueprint (선택 사항: 대시보드에서 직접 만들어도 같은 설정이다)
+services:
+  - type: web
+    name: haema-team-manager
+    runtime: docker
+    region: singapore        # Supabase(서울)와 가까운 리전
+    plan: starter            # free 는 15분 유휴 시 잠들고 메모리가 작아 업무용으로 부적합
+    healthCheckPath: /_stcore/health
+    autoDeploy: true
+    envVars:
+      - key: DATABASE_URL    # Supabase 접속 문자열 (Streamlit Cloud secrets 의 connections.supabase.url 과 같은 값)
+        sync: false          # 값은 Render 대시보드에서 직접 입력 (깃에 올리지 않음)
